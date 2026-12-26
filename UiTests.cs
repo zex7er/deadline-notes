@@ -35,6 +35,7 @@ internal static class UiTests
                 if (store.State.Notes is not [{ Title: "Проверка редактора" }])
                     throw new InvalidOperationException("The saved test note did not persist.");
                 TestReminderWindow(store.State.Notes[0]);
+                await TestGroupedReminders(store.State.Notes[0]);
                 var retained = references.Count(reference => reference.IsAlive);
                 Console.WriteLine($"UI: 14 WebView2 cycles; retained editor windows: {retained}; managed bytes: {string.Join(", ", samples)}");
                 if (retained > 2 || samples[^1] - baseline > 2_000_000)
@@ -83,6 +84,8 @@ internal static class UiTests
             throw new InvalidOperationException("Tiptap did not initialize.");
         if (write)
         {
+            // The test editor is invisible. Keep browser confirmation dialogs from blocking automated input.
+            await browser.ExecuteScriptAsync("window.confirm = () => true;");
             await browser.ExecuteScriptAsync("document.querySelector('.np-file').click()");
             await WaitForUi(browser,
                 "document.querySelector('.np-thumb img')?.naturalWidth > 0 && document.querySelector('.np-images .np-attachment').offsetWidth === 112 && document.querySelector('.np-thumb img').offsetHeight === 62 && document.querySelector('.np-feedback').textContent.includes('missing-file.txt')",
@@ -226,17 +229,182 @@ internal static class UiTests
             await WaitForUi(browser, "document.querySelectorAll('.np-note').length === 2", "second note saved");
             await browser.ExecuteScriptAsync("""
                 (() => {
-                    document.querySelector(".np-note-menu summary").click();
-                    document.querySelector(".np-note-menu[open] .np-menu-remove").click();
+                    const row = Array.from(document.querySelectorAll(".np-note-row"))
+                        .find(item => item.querySelector(".np-note-head strong").textContent === "Удалить в тесте");
+                    row.querySelector(".np-note-menu summary").click();
+                    row.querySelector(".np-note-menu[open] .np-menu-remove").click();
                     document.querySelector(".np-confirm form").requestSubmit();
                 })();
                 """);
             await WaitForUi(browser, "document.querySelectorAll('.np-note').length === 1 && document.querySelector('.np-note').textContent.includes('Проверка редактора')", "note deletion");
+            Console.WriteLine("Single-note editor checks passed; exercising list operations.");
+            await CheckListOperations(browser);
+            await CheckNotesOrganization(browser);
             Console.WriteLine("UI regressions: fixed thumbnails, isolated image zoom, split time, menu deletion and existing editor features passed.");
         }
         editor.Close();
         await Task.Delay(120);
         return new WeakReference(editor);
+    }
+
+    private static async Task CheckListOperations(CoreWebView2 browser)
+    {
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                document.querySelector(".np-group-add").click();
+                const form = document.querySelector(".np-group-editor form");
+                form.elements.groupName.value = "Приёмка";
+                form.requestSubmit();
+            })();
+            """);
+        await WaitForUi(browser, "Boolean(document.querySelector('.np-group'))", "destination group");
+        await CreateListNote(browser, "Срочная проверка", "high", "2030-04-04");
+        await CreateListNote(browser, "Обычная проверка", "low", "2030-04-01");
+        await WaitForUi(browser, "document.querySelector('.np-note-count').textContent.trim() === '⋅ 3' && document.querySelector('.np-note').textContent.includes('Срочная проверка')",
+            "overall count and priority sorting");
+        var dragAccepted = await browser.ExecuteScriptAsync("""
+            (() => {
+                const card = document.querySelector(".np-note");
+                const group = document.querySelector(".np-group");
+                const data = new DataTransfer();
+                card.dispatchEvent(new DragEvent("dragstart", {bubbles:true,cancelable:true,dataTransfer:data}));
+                const hover = new DragEvent("dragover", {bubbles:true,cancelable:true,dataTransfer:data});
+                group.dispatchEvent(hover);
+                const highlighted = group.classList.contains("np-group-drop");
+                group.dispatchEvent(new DragEvent("drop", {bubbles:true,cancelable:true,dataTransfer:data}));
+                return hover.defaultPrevented && highlighted;
+            })();
+            """);
+        if (dragAccepted != "true") throw new InvalidOperationException("Note drag did not activate its destination.");
+        await WaitForUi(browser, "document.querySelector('.np-group .np-note')?.textContent.includes('Срочная проверка')",
+            "dragged note persisted in group");
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                document.querySelector(".np-select-mode").click();
+                for (const note of document.querySelectorAll(".np-note")) {
+                    if (note.textContent.includes("ая проверка")) note.click();
+                }
+                const destination = document.querySelector(".np-batch-group");
+                destination.selectedIndex = 2;
+                destination.dispatchEvent(new Event("change"));
+                document.querySelector(".np-batch-apply").click();
+            })();
+            """);
+        await WaitForUi(browser, "document.querySelectorAll('.np-group .np-note').length === 2 && !document.querySelector('.np-list-feedback').textContent", "batch move without a persistent message");
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                const kind = document.querySelector(".np-batch-kind");
+                kind.value = "priority";
+                kind.dispatchEvent(new Event("change"));
+                document.querySelector(".np-batch-priority").value = "low";
+                document.querySelector(".np-batch-apply").click();
+            })();
+            """);
+        await WaitForUi(browser, "document.querySelectorAll('.np-group .np-tag.low').length === 2", "batch priority");
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                const filter = document.querySelector(".np-priority-filter");
+                filter.value = "low";
+                filter.dispatchEvent(new Event("change"));
+            })();
+            """);
+        await WaitForUi(browser, "document.querySelectorAll('.np-note').length === 2 && document.querySelector('.np-note-count').textContent.trim() === '⋅ 3'",
+            "filtered results retain total count");
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                document.querySelector(".np-batch-delete").click();
+                document.querySelector(".np-confirm form").requestSubmit();
+            })();
+            """);
+        await WaitForUi(browser, "document.querySelectorAll('.np-note').length === 0 && document.querySelector('.np-note-count').textContent.trim() === '⋅ 1'",
+            "batch deletion and live count");
+        Console.WriteLine("Notes list: drag between groups, batch move/priority/delete, sorting, filter and count passed.");
+    }
+
+    private static async Task CheckNotesOrganization(CoreWebView2 browser)
+    {
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                document.querySelector(".np-select-mode").click();
+                const filter = document.querySelector(".np-priority-filter");
+                filter.value = "";
+                filter.dispatchEvent(new Event("change"));
+                document.querySelector(".np-group-pin").click();
+            })();
+            """);
+        await WaitForUi(browser, "Boolean(document.querySelector('.np-overdue-drawer + .np-pinned-group')) && document.querySelector('.np-top .np-trash-open').offsetHeight === document.querySelector('.np-top .np-add').offsetHeight", "pin directly below overdue drawer and equal header button heights");
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                document.querySelector(".np-add").click();
+                const form = document.querySelector(".np-editor");
+                const fields = form.elements;
+                fields.title.value = "Истёкший тест";
+                fields.deadline.value = "2020-03-20";
+                fields.dueHour.value = "16";
+                fields.dueMinute.value = "30";
+                form.requestSubmit();
+            })();
+            """);
+        await WaitForUi(browser, "document.querySelector('.np-note-count').textContent.trim() === '⋅ 2' && document.querySelectorAll('.np-note').length === 1 && document.querySelector('.np-overdue-drawer summary').textContent === 'Просроченные ⋅ 1'", "overdue note counted at the top");
+        await browser.ExecuteScriptAsync("document.querySelector('.np-overdue-drawer summary').click()");
+        await WaitForUi(browser, "document.querySelector('.np-overdue-items .np-note')?.textContent.includes('Истёкший тест')", "overdue drawer");
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                const row = document.querySelector(".np-overdue-items .np-note-row");
+                row.querySelector("summary").click();
+                row.querySelector(".np-menu-copy").click();
+            })();
+            """);
+        await WaitForUi(browser, "document.querySelectorAll('.np-overdue-items .np-note').length === 2 && document.querySelector('.np-overdue-items').textContent.includes('Истёкший тест (копия)')", "copy from menu");
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                const row = Array.from(document.querySelectorAll(".np-note-row"))
+                    .find(item => item.querySelector(".np-note-head strong").textContent === "Истёкший тест");
+                row.querySelector("summary").click();
+                row.querySelector(".np-menu-remove").click();
+                document.querySelector(".np-confirm form").requestSubmit();
+            })();
+            """);
+        await WaitForUi(browser, "document.querySelectorAll('.np-overdue-items .np-note').length === 1", "note moved to trash");
+        await browser.ExecuteScriptAsync("document.querySelector('.np-trash-open').click()");
+        await WaitForUi(browser, "document.querySelector('.np-trash').open && document.querySelector('.np-trash-body').textContent.includes('Истёкший тест')", "trash dialog");
+        await browser.ExecuteScriptAsync("""
+            Array.from(document.querySelectorAll(".np-trash-row")).find(row =>
+                row.querySelector("span").textContent === "Истёкший тест").querySelector("button").click()
+            """);
+        await WaitForUi(browser, "document.querySelectorAll('.np-overdue-items .np-note').length === 2 && !Array.from(document.querySelectorAll('.np-trash-row span')).some(label => label.textContent === 'Истёкший тест')", "restoring into the overdue drawer");
+        await browser.ExecuteScriptAsync("""
+            (() => {
+                document.querySelector(".np-trash-close").click();
+                document.querySelector(".np-select-mode").click();
+                document.querySelectorAll(".np-overdue-items .np-note").forEach(card => card.click());
+                document.querySelector(".np-batch-delete").click();
+                document.querySelector(".np-confirm form").requestSubmit();
+            })();
+            """);
+        await WaitForUi(browser, "document.querySelector('.np-note-count').textContent.trim() === '⋅ 1'", "cleanup of overdue fixtures");
+        Console.WriteLine("Notes organization: overdue drawer and count, icon pin and trash, copy and restore passed.");
+    }
+
+    private static async Task CreateListNote(CoreWebView2 browser, string title, string priority, string deadline)
+    {
+        var arguments = System.Text.Json.JsonSerializer.Serialize(new { title, priority, deadline }, NoteStore.Json);
+        await browser.ExecuteScriptAsync($$"""
+            (data => {
+                document.querySelector(".np-add").click();
+                const form = document.querySelector(".np-editor");
+                form.elements.title.value = data.title;
+                form.elements.priority.value = data.priority;
+                form.elements.deadline.value = data.deadline;
+                form.elements.dueHour.value = "16";
+                form.elements.dueMinute.value = "00";
+                form.requestSubmit();
+            })({{arguments}});
+            """);
+        var encoded = System.Text.Json.JsonSerializer.Serialize(title);
+        await WaitForUi(browser,
+            $"Array.from(document.querySelectorAll('.np-note')).some(card => card.querySelector('strong').textContent === {encoded})",
+            title + " saved");
     }
 
     private static void TestReminderWindow(Note note)
@@ -260,20 +428,129 @@ internal static class UiTests
                 pixels.GetPixel(header.Width / 2, 4).ToArgb() != expected)
                 throw new InvalidOperationException("The notification header has uneven background colors.");
         }
+        using (var outline = new Bitmap(window.Width, window.Height))
+        {
+            window.DrawToBitmap(outline, new Rectangle(Point.Empty, outline.Size));
+            var x = outline.Width / 2;
+            var y = outline.Height / 2;
+            bool HasStroke(IEnumerable<Point> points) => points.Any(point => outline.GetPixel(point.X, point.Y).R >= 80);
+            var offset = Enumerable.Range(0, window.Padding.Left);
+            if (!HasStroke(offset.Select(distance => new Point(distance, y))) ||
+                !HasStroke(offset.Select(distance => new Point(outline.Width - 1 - distance, y))) ||
+                !HasStroke(offset.Select(distance => new Point(x, distance))) ||
+                !HasStroke(offset.Select(distance => new Point(x, outline.Height - 1 - distance))))
+                throw new InvalidOperationException("Part of the notification perimeter is missing.");
+            var cornerDepth = Math.Max(5, (int)Math.Round(9d * window.DeviceDpi / 96d));
+            var diagonal = Enumerable.Range(1, cornerDepth);
+            if (!HasStroke(diagonal.Select(i => new Point(i, i))) ||
+                !HasStroke(diagonal.Select(i => new Point(outline.Width - 1 - i, i))) ||
+                !HasStroke(diagonal.Select(i => new Point(i, outline.Height - 1 - i))) ||
+                !HasStroke(diagonal.Select(i => new Point(outline.Width - 1 - i, outline.Height - 1 - i))))
+                throw new InvalidOperationException("The rounded notification contour is missing a corner.");
+        }
         var bounds = Screen.FromControl(window).Bounds;
         if (window.Bounds != ReminderWindow.CenterIn(bounds, window.Size) ||
-            window.FormBorderStyle != FormBorderStyle.None || window.Region is null ||
-            window.Controls.Find("reminderHeading", true).Single().Text != "Приближается дедлайн")
+            window.FormBorderStyle != FormBorderStyle.None || window.Region is null || !window.TopMost ||
+            window.Controls.Find("reminderHeading", true).Length != 2)
             throw new InvalidOperationException("Reminder window was not centered.");
         var statuses = window.Controls.Find("deliveryStatus", true).Cast<Label>().ToArray();
         var groups = window.Controls.Find("groupName", true).Cast<Label>().ToArray();
         var priorities = window.Controls.Find("priority", true).Cast<Label>().ToArray();
-        if (!statuses.Select(label => label.Text).SequenceEqual(["В срок", "Просрочено"]) ||
-            !groups.Select(label => label.Text).SequenceEqual([group.Name, "Без группы"]) ||
-            !priorities.Select(label => label.Text).SequenceEqual(["Высокий", "Низкий"]))
+        if (!statuses.Select(label => label.Text).SequenceEqual(["Просрочено", "В срок"]) ||
+            !groups.Select(label => label.Text).SequenceEqual(["Без группы", group.Name]) ||
+            !priorities.Select(label => label.Text).SequenceEqual(["Низкий", "Высокий"]))
             throw new InvalidOperationException("Reminder window metadata did not match the two tasks.");
+        var screen = Screen.FromControl(window);
+        var area = screen.WorkingArea;
+        if (area.Width - window.Width > 60 && area.Height - window.Height > 60)
+        {
+            var original = window.Location;
+            var start = new Point(original.X + 26, original.Y + 12);
+            var moved = new Point(start.X + 30, start.Y + 20);
+            window.BeginWindowDrag(start);
+            window.MoveWindowDrag(moved);
+            window.EndWindowDrag(moved);
+            var destination = window.Location;
+            window.ShowNotes(rows);
+            window.PositionOnMonitor();
+            if (destination == original || window.Location != destination || !window.TopMost)
+                throw new InvalidOperationException("A moved notification re-centered or lost topmost state.");
+        }
         window.Complete();
-        Console.WriteLine("Native reminder: uniform header background, centered window, group, priority and status labels passed.");
+        Console.WriteLine("Native reminder: continuous perimeter, centered startup, movable topmost window and reminder labels passed.");
+    }
+
+    private static async Task TestGroupedReminders(Note template)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var priorities = new[] { "medium", "high", "low", "high", "medium" };
+        var minutes = new[] { 70, 90, 15, 25, 30 };
+        var notes = (from overdue in new[] { true, false }
+                     from index in Enumerable.Range(0, 5)
+                     select template with
+                     {
+                         Id = Guid.NewGuid(), Title = $"{(overdue ? "Поздно" : "В срок")} {index}",
+                         Priority = priorities[index], Deadline = now.AddMinutes(minutes[index] * (overdue ? -1 : 1))
+                     }).ToArray();
+        ReminderWindow? active = null;
+        using var window = new ReminderWindow(note =>
+        {
+            notes = notes.Where(item => item.Id != note.Id).ToArray();
+            active!.ShowNotes(ReminderRow.For(notes, [], now));
+        }) { ShowInTaskbar = false, Opacity = 0 };
+        active = window;
+        window.ShowNotes(ReminderRow.For(notes, [], now));
+        window.Show();
+        Control Find(string name) => window.Controls.Find(name, true).Single();
+        if (!window.Controls.Find("noteTitle", true).Select(label => label.Text).SequenceEqual(["Поздно 1", "В срок 3"]) ||
+            !Find("upcomingToggle").Text.Contains("И ещё 4 задачи") || !Find("overdueToggle").Text.Contains("И ещё 4 задачи"))
+            throw new InvalidOperationException("The 5+5 groups did not initially show one sorted lead each.");
+        var collapsedHeight = window.Height;
+        var lead = window.Controls.Find("reminderRow", true).First();
+        int outerResizes = 0;
+        int fullRedraws = 0;
+        window.SizeChanged += (_, _) => outerResizes++;
+        window.Invalidated += (_, args) =>
+        {
+            if (args.InvalidRect.Contains(window.ClientRectangle)) fullRedraws++;
+        };
+        ((Button)Find("upcomingToggle")).PerformClick();
+        var afterClick = outerResizes;
+        await Task.Delay(260);
+        if (outerResizes != afterClick || afterClick > 1)
+            throw new InvalidOperationException("The outer window was resized during the drawer animation.");
+        if (afterClick > 0 && fullRedraws == 0)
+            throw new InvalidOperationException("The original frame was not invalidated after opening a drawer.");
+        var expandedHeight = window.Height;
+        var extra = (ReminderViewport)Find("upcomingExtra");
+        var card = extra.Content.Controls[0];
+        if (extra.Content.Controls.Count != 4 || extra.ScrollRange <= 0 ||
+            Math.Abs(extra.Height - card.Height * 1.5) > 2 || expandedHeight - collapsedHeight > extra.Height + 2 ||
+            !extra.Controls.Find("noteTitle", true).Select(label => label.Text).SequenceEqual(["В срок 1", "В срок 4", "В срок 0", "В срок 2"]) ||
+            !ReferenceEquals(lead, window.Controls.Find("reminderRow", true).First()))
+            throw new InvalidOperationException("The upcoming drawer is not sorted and bounded to 1.5 cards.");
+        extra.ScrollTo(card.Height);
+        if (extra.Offset <= 0 || extra.Content.Top != -extra.Offset) throw new InvalidOperationException("Drawer failed to scroll.");
+        ((Button)Find("overdueToggle")).PerformClick();
+        await Task.Delay(260);
+        if (((ReminderViewport)Find("overdueExtra")).Content.Controls.Count != 4 || !window.TopMost)
+            throw new InvalidOperationException("The two drawers are not independent.");
+        var firstUpcoming = window.Controls.Find("reminderRow", true).Cast<TableLayoutPanel>()
+            .First(row => row.Controls.Find("noteTitle", true).Single().Text == "В срок 3");
+        ((Button)firstUpcoming.GetControlFromPosition(1, 0)!).PerformClick();
+        if (notes.Length != 9 || window.Controls.Find("noteTitle", true).Any(label => label.Text == "В срок 3") ||
+            ((ReminderViewport)Find("upcomingExtra")).Content.Controls.Count != 3)
+            throw new InvalidOperationException("Acknowledgement did not promote the next upcoming task.");
+        var redrawsBeforeClosing = fullRedraws;
+        var resizesBeforeClosing = outerResizes;
+        ((Button)Find("upcomingToggle")).PerformClick();
+        await Task.Delay(260);
+        if (((ReminderViewport)Find("upcomingExtra")).Visible ||
+            outerResizes - resizesBeforeClosing > 1 ||
+            (outerResizes > resizesBeforeClosing && fullRedraws == redrawsBeforeClosing))
+            throw new InvalidOperationException("Closing a drawer left an invalid native frame.");
+        window.Complete();
+        Console.WriteLine("Grouped reminders: 5+5, priority and due-date order, independent scrolling drawers, and acknowledgement passed.");
     }
 
     private static async Task WaitForUi(CoreWebView2 browser, string predicate, string subject)

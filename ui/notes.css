@@ -180,3 +180,48 @@ html,body{margin:0;background:#212121;color:#f2f2f2}
 #notes-preview .np-time-field{display:grid;gap:4px;align-content:start;color:var(--quiet);font-size:12px}
 #notes-preview .np-time-inputs{display:grid;grid-template-columns:3em auto 3em;gap:5px;align-items:center;width:max-content;color:var(--ink)}
 #notes-preview .np-time-inputs input{padding:7px 3px;text-align:center;font-variant-numeric:tabular-nums}
+#notes-preview .np-note-count{font-size:.77em;font-weight:600;color:var(--quiet);white-space:nowrap}
+#notes-preview .np-list-actions,#notes-preview .np-batch-summary,#notes-preview .np-batch-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+#notes-preview .np-select-mode,#notes-preview .np-batch button{padding:6px 8px;background:#383838;font-size:12px}
+#notes-preview .np-select-mode[aria-pressed=true]{color:#e1f3e8;background:#385044}
+#notes-preview .np-filter{display:flex;align-items:center;gap:7px;margin-bottom:10px;font-size:12px;color:var(--quiet)}
+#notes-preview .np-filter select{width:auto;max-width:100%;padding:4px 7px;font-size:13px}
+#notes-preview .np-batch{display:grid;gap:7px;border:1px solid var(--line);border-radius:8px;padding:8px;margin-bottom:10px;background:var(--surface)}
+#notes-preview .np-batch-count{font-size:12px;color:var(--quiet);overflow-wrap:anywhere}
+#notes-preview .np-batch-summary{justify-content:space-between}
+#notes-preview .np-batch-actions select{width:auto;max-width:100%;padding:4px 7px;font-size:12px}
+#notes-preview .np-batch-delete{color:#fac3c9}
+#notes-preview .np-batch button:disabled{opacity:.5}
+#notes-preview .np-ungrouped-section{display:grid;gap:7px;padding:5px;border:1px solid transparent;border-radius:10px;min-height:34px}
+#notes-preview .np-ungrouped-section .np-ungrouped{padding:3px 4px}
+#notes-preview .np-note[draggable=true]{cursor:grab}
+#notes-preview .np-note.np-note-dragging{opacity:.55}
+#notes-preview .np-group-drop{outline:2px solid #9dbdac;outline-offset:-2px;background:#304039}
+#notes-preview .np-filter-empty{margin:0;padding:5px;color:var(--quiet);font-size:13px}
+#notes-preview .np-note[data-multi=true]::after{content:"";position:absolute;inset-block-start:12px;inset-inline-end:12px;inline-size:16px;block-size:16px;border:1px solid #8a9d91;border-radius:4px}
+#notes-preview .np-note[data-multi=true][aria-pressed=true]::after{content:"✓";text-align:center;line-height:16px;background:#b9dfc5;color:#18291f;border-color:#b9dfc5}
+html{scrollbar-color:#707070 #252525;scrollbar-width:thin}
+#notes-preview .np-trash-open,#notes-preview .np-trash-restore,#notes-preview .np-trash-close{background:#383838;padding:6px 8px;font-size:12px}
+#notes-preview .np-top-actions{margin-left:auto;display:flex;align-items:stretch;gap:8px}
+#notes-preview .np-top-actions .np-add{margin-left:0;min-height:37px}
+#notes-preview .np-top-actions .np-trash-open{display:grid;place-items:center;min-height:37px;aspect-ratio:1;padding:0}
+#notes-preview .np-system-icon{font:normal 16px/1 "Segoe MDL2 Assets","Segoe Fluent Icons",sans-serif}
+#notes-preview .np-group-pin{padding:5px;background:transparent;color:var(--quiet);line-height:1}
+#notes-preview .np-group-pin:hover{color:var(--ink)}
+#notes-preview .np-group-pin[aria-pressed=true]{color:#b9dfc5}
+#notes-preview .np-overdue-drawer{border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+#notes-preview .np-overdue-drawer summary{list-style:none;padding:7px 9px;color:#f3b4c0;font-size:13px;font-weight:650;cursor:pointer}
+#notes-preview .np-overdue-drawer summary::-webkit-details-marker{display:none}
+#notes-preview .np-overdue-drawer summary::before{content:"▸";margin-inline-end:7px}
+#notes-preview .np-overdue-drawer[open] summary::before{content:"▾"}
+#notes-preview .np-overdue-items{display:grid;gap:6px;padding:0 6px 6px}
+#notes-preview .np-note-menu>div{display:grid;gap:3px}
+#notes-preview .np-menu-copy{text-align:left;background:transparent;padding:5px 8px}
+#notes-preview .np-menu-copy:hover{background:#484848}
+#notes-preview .np-trash{width:min(440px,90vw)}
+#notes-preview .np-trash h2{margin:0}
+#notes-preview .np-trash-body{display:grid;gap:7px;padding:12px}
+#notes-preview .np-trash-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px;border:1px solid var(--line);border-radius:8px}
+#notes-preview .np-trash-row span{min-width:0;overflow-wrap:anywhere}
+#notes-preview .np-trash-status{margin:0;padding:0 12px 10px;color:#f3b4c0}
+#notes-preview .np-trash-status:empty{display:none}

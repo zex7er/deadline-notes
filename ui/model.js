@@ -51,3 +51,25 @@ export function summary(value) {
   visit(editorDocument(value));
   return parts.join(" ").slice(0, 300);
 }
+
+const priorityRank = { high: 0, medium: 1, low: 2 };
+const timestamp = (value, fallback) => {
+  const parsed = value ? Date.parse(value) : NaN;
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+
+/** Shows the most urgent notes first without changing the saved order. */
+export function orderedNotes(notes, priority = "") {
+  return notes.filter(note => !priority || note.priority === priority).sort((a, b) => {
+    const rank = (priorityRank[a.priority] ?? 3) - (priorityRank[b.priority] ?? 3);
+    if (rank) return rank;
+    const deadlineA = timestamp(a.deadline, Infinity);
+    const deadlineB = timestamp(b.deadline, Infinity);
+    if (deadlineA !== deadlineB) return deadlineA < deadlineB ? -1 : 1;
+    return timestamp(b.created, 0) - timestamp(a.created, 0);
+  });
+}
+
+export function isOverdue(note, now = Date.now()) {
+  return timestamp(note.deadline, Infinity) <= now;
+}

@@ -195,9 +195,14 @@ internal sealed class EditorWindow : Form
                 "read" => _store.State,
                 "save" => Save(body.Deserialize<NoteInput>(NoteStore.Json) ?? throw new InvalidDataException()),
                 "deleteNote" => DeleteNote(body.GetGuid()),
+                "changeNotes" => ChangeNotes(body.Deserialize<NoteBatch>(NoteStore.Json) ?? throw new InvalidDataException()),
+                "readTrash" => _store.State.Trash,
+                "restoreNote" => RestoreNote(body.GetGuid()),
+                "copyNote" => _store.CopyNote(body.GetGuid(), DateTimeOffset.UtcNow),
                 "saveGroup" => SaveGroup(body.Deserialize<GroupInput>(NoteStore.Json) ?? throw new InvalidDataException()),
                 "deleteGroup" => DeleteGroup(body.GetGuid()),
                 "collapseGroup" => _store.CollapseGroup(body.Deserialize<GroupCollapse>(NoteStore.Json) ?? throw new InvalidDataException()),
+                "pinGroup" => _store.PinGroup(body.Deserialize<GroupPin>(NoteStore.Json) ?? throw new InvalidDataException()),
                 "resize" => SaveSplit(body.GetDouble()),
                 "attach" => Attach(body),
                 "copyPicture" => CopyPicture(body.GetGuid()),
@@ -239,11 +244,25 @@ internal sealed class EditorWindow : Form
         }));
     }
 
-    private bool DeleteNote(Guid id)
+    private DeletedNote[] DeleteNote(Guid id)
     {
-        var deleted = _store.DeleteNote(id);
-        if (deleted) _stateChanged();
-        return deleted;
+        var trash = _store.DeleteNote(id);
+        _stateChanged();
+        return trash;
+    }
+
+    private int ChangeNotes(NoteBatch input)
+    {
+        var count = _store.ChangeNotes(input);
+        _stateChanged();
+        return count;
+    }
+
+    private Note RestoreNote(Guid id)
+    {
+        var note = _store.RestoreNote(id);
+        _stateChanged();
+        return note;
     }
 
     private NoteGroup SaveGroup(GroupInput input)

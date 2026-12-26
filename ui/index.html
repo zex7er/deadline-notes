@@ -9,10 +9,47 @@
 </head>
 <body>
 <div id="notes-preview">
-  <header class="np-top"><img class="np-logo" src="icon.png" alt=""><strong>Заметки</strong><button type="button" class="np-add">＋ Новая задача</button></header>
+  <header class="np-top">
+    <img class="np-logo" src="icon.png" alt=""><strong>Заметки</strong>
+    <div class="np-top-actions">
+      <button type="button" class="np-trash-open" aria-label="Корзина" title="Корзина"><span class="np-system-icon" aria-hidden="true">&#xE74D;</span></button>
+      <button type="button" class="np-add">＋ Новая задача</button>
+    </div>
+  </header>
   <div class="np-layout">
     <section class="np-list" aria-label="Список задач">
-      <div class="np-list-head"><h2>Мои заметки</h2><button type="button" class="np-group-add">＋ Группа</button></div>
+      <div class="np-list-head">
+        <h2>Мои заметки <span class="np-note-count">⋅ 0</span></h2>
+        <div class="np-list-actions">
+          <button type="button" class="np-select-mode" aria-pressed="false">Выбрать</button>
+          <button type="button" class="np-group-add">＋ Группа</button>
+        </div>
+      </div>
+      <label class="np-filter">Приоритет
+        <select class="np-priority-filter" aria-label="Фильтр по приоритету">
+          <option value="">Все приоритеты</option>
+          <option value="high">Высокий</option>
+          <option value="medium">Средний</option>
+          <option value="low">Низкий</option>
+        </select>
+      </label>
+      <div class="np-batch" hidden>
+        <div class="np-batch-summary"><span class="np-batch-count" aria-live="polite"></span><button type="button" class="np-select-visible">Выбрать видимые</button></div>
+        <div class="np-batch-actions">
+          <select class="np-batch-kind" aria-label="Действие с выбранными заметками">
+            <option value="move">Перенести в группу</option>
+            <option value="priority">Изменить приоритет</option>
+          </select>
+          <select class="np-batch-group" aria-label="Группа назначения"></select>
+          <select class="np-batch-priority" aria-label="Новый приоритет" hidden>
+            <option value="high">Высокий</option>
+            <option value="medium">Средний</option>
+            <option value="low">Низкий</option>
+          </select>
+          <button type="button" class="np-batch-apply">Применить</button>
+          <button type="button" class="np-batch-delete">Удалить</button>
+        </div>
+      </div>
       <p class="np-list-feedback" role="status"></p>
       <div class="np-items"></div>
     </section>
@@ -87,6 +124,11 @@
       <p class="np-group-error" role="status"></p>
       <div class="np-note-actions"><button type="button" class="np-group-cancel">Отмена</button><button type="submit">Сохранить</button></div>
     </form>
+  </dialog>
+  <dialog class="np-trash" aria-labelledby="np-trash-heading">
+    <header><h2 id="np-trash-heading">Корзина</h2><button type="button" class="np-trash-close">Закрыть</button></header>
+    <div class="np-trash-body"></div>
+    <p class="np-trash-status" role="status"></p>
   </dialog>
   <dialog class="np-confirm" aria-labelledby="np-confirm-heading">
     <form>

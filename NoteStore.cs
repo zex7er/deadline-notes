@@ -7,13 +7,16 @@ internal sealed record Note(Guid Id, string Title, string Body, string Priority,
     DateTimeOffset Created, DateTimeOffset? Deadline, DateTimeOffset? Reminder, DateTimeOffset? Acknowledged, Guid[] Files,
     int ReminderAmount, string ReminderUnit, Guid? GroupId = null);
 internal sealed record Attachment(Guid Id, string Name, long Size, string? ImageType);
-internal sealed record NoteGroup(Guid Id, string Name, bool Collapsed);
-internal sealed record NotesState(Note[] Notes, Attachment[] Attachments, double Split, NoteGroup[] Groups);
+internal sealed record NoteGroup(Guid Id, string Name, bool Collapsed, bool Pinned = false);
+internal sealed record DeletedNote(Note Note, DateTimeOffset DeletedAt);
+internal sealed record NotesState(Note[] Notes, Attachment[] Attachments, double Split, NoteGroup[] Groups, DeletedNote[] Trash);
 internal sealed record NoteInput(Guid? Id, string Title, string Body, string Priority,
     DateTimeOffset? Deadline, DateTimeOffset? Reminder, Guid[] Files, int ReminderAmount, string ReminderUnit,
     Guid? GroupId = null);
 internal sealed record GroupInput(Guid? Id, string Name);
 internal sealed record GroupCollapse(Guid Id, bool Collapsed);
+internal sealed record GroupPin(Guid Id, bool Pinned);
+internal sealed record NoteBatch(Guid[] Ids, string Action, Guid? GroupId, string? Priority);
 
 internal sealed class NoteStore
 {
@@ -38,10 +41,10 @@ internal sealed class NoteStore
             using var input = File.OpenRead(_statePath);
             var stored = JsonSerializer.Deserialize<NotesState>(input, Json) ?? throw new InvalidDataException();
             if (stored.Notes is null || stored.Attachments is null) throw new InvalidDataException();
-            // Version 0.1 did not store groups.
-            State = stored with { Groups = stored.Groups ?? [] };
+            // Older versions did not store groups or a recycle bin.
+            State = stored with { Groups = stored.Groups ?? [], Trash = (stored.Trash ?? []).Take(5).ToArray() };
         }
-        else State = new([], [], 36, []);
+        else State = new([], [], 36, [], []);
     }
 
     /// <summary>Persists a validated note and preserves its original publication time.</summary>
@@ -70,12 +73,69 @@ internal sealed class NoteStore
         return result;
     }
 
-    internal bool DeleteNote(Guid id)
+    internal DeletedNote[] DeleteNote(Guid id)
     {
-        var notes = State.Notes.Where(note => note.Id != id).ToArray();
-        if (notes.Length == State.Notes.Length) return false;
+        if (State.Notes.All(note => note.Id != id)) throw new InvalidDataException("Заметка отсутствует.");
+        MoveToTrash([id]);
+        return State.Trash;
+    }
+
+    private void MoveToTrash(Guid[] ids)
+    {
+        var index = State.Notes.ToDictionary(note => note.Id);
+        var removed = ids.ToHashSet();
+        var now = DateTimeOffset.UtcNow;
+        var trash = ids.Reverse().Select(id => new DeletedNote(index[id], now)).Concat(State.Trash).Take(5).ToArray();
+        Commit(State with { Notes = State.Notes.Where(note => !removed.Contains(note.Id)).ToArray(), Trash = trash });
+    }
+
+    internal Note RestoreNote(Guid id)
+    {
+        var entry = State.Trash.SingleOrDefault(item => item.Note.Id == id)
+            ?? throw new InvalidDataException("Заметки больше нет в корзине.");
+        if (State.Notes.Length >= 4_000) throw new InvalidDataException("Достигнут предел числа заметок.");
+        var note = entry.Note;
+        if (note.GroupId is { } groupId && State.Groups.All(group => group.Id != groupId)) note = note with { GroupId = null };
+        Commit(State with { Notes = [note, .. State.Notes], Trash = State.Trash.Where(item => item.Note.Id != id).ToArray() });
+        return note;
+    }
+
+    internal Note CopyNote(Guid id, DateTimeOffset now)
+    {
+        var note = State.Notes.SingleOrDefault(item => item.Id == id) ?? throw new InvalidDataException("Заметка отсутствует.");
+        const string suffix = " (копия)";
+        var prefix = note.Title[..Math.Min(note.Title.Length, 120 - suffix.Length)].TrimEnd();
+        if (prefix.Length > 0 && char.IsHighSurrogate(prefix[^1])) prefix = prefix[..^1];
+        return Save(new NoteInput(null, prefix + suffix, note.Body, note.Priority, note.Deadline, null, note.Files,
+            note.ReminderAmount, note.ReminderUnit, note.GroupId), now);
+    }
+
+    /// <summary>Applies a validated list operation in a single storage write.</summary>
+    internal int ChangeNotes(NoteBatch batch)
+    {
+        if (batch.Ids is null || batch.Ids.Length is < 1 or > 4000)
+            throw new InvalidDataException("Выберите хотя бы одну заметку.");
+        var ids = batch.Ids.ToHashSet();
+        if (ids.Count != batch.Ids.Length || State.Notes.Count(note => ids.Contains(note.Id)) != ids.Count)
+            throw new InvalidDataException("Одна из выбранных заметок больше не существует.");
+        if (batch.Action == "delete")
+        {
+            MoveToTrash(batch.Ids);
+            return ids.Count;
+        }
+
+        var notes = batch.Action switch
+        {
+            "move" when batch.GroupId is null || State.Groups.Any(group => group.Id == batch.GroupId) =>
+                State.Notes.Select(note => ids.Contains(note.Id) ? note with { GroupId = batch.GroupId } : note).ToArray(),
+            "move" => throw new InvalidDataException("Группа больше не существует."),
+            "priority" when batch.Priority is "low" or "medium" or "high" =>
+                State.Notes.Select(note => ids.Contains(note.Id) ? note with { Priority = batch.Priority } : note).ToArray(),
+            "priority" => throw new InvalidDataException("Недопустимый приоритет."),
+            _ => throw new InvalidDataException("Недопустимое действие с заметками.")
+        };
         Commit(State with { Notes = notes });
-        return true;
+        return ids.Count;
     }
 
     internal NoteGroup SaveGroup(GroupInput input)
@@ -109,6 +169,13 @@ internal sealed class NoteStore
         if (!State.Groups.Any(group => group.Id == input.Id)) throw new InvalidDataException("Группа больше не существует.");
         Commit(State with { Groups = State.Groups.Select(group => group.Id == input.Id ? group with { Collapsed = input.Collapsed } : group).ToArray() });
         return input.Collapsed;
+    }
+
+    internal bool PinGroup(GroupPin input)
+    {
+        if (!State.Groups.Any(group => group.Id == input.Id)) throw new InvalidDataException("Группа больше не существует.");
+        Commit(State with { Groups = State.Groups.Select(group => group.Id == input.Id ? group with { Pinned = input.Pinned } : group).ToArray() });
+        return input.Pinned;
     }
 
     /// <summary>Finds every due, unacknowledged reminder, including reminders with identical times.</summary>
@@ -171,7 +238,7 @@ internal sealed class NoteStore
 
     internal void CleanupDraftFiles()
     {
-        var referenced = State.Notes.SelectMany(note => note.Files).ToHashSet();
+        var referenced = State.Notes.Concat(State.Trash.Select(entry => entry.Note)).SelectMany(note => note.Files).ToHashSet();
         var keep = State.Attachments.Where(file => referenced.Contains(file.Id)).ToArray();
         if (keep.Length == State.Attachments.Length) return;
         var discard = State.Attachments.Where(file => !referenced.Contains(file.Id)).ToArray();

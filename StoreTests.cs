@@ -53,7 +53,8 @@ internal static class StoreTests
             Ensure(store.State.Notes.Single(note => note.Id == first.Id).GroupId == group.Id, "note group persisted");
             store.DeleteGroup(group.Id);
             Ensure(store.State.Groups.Length == 0 && store.State.Notes.All(note => note.GroupId is null), "group removal preserves notes");
-            Ensure(store.DeleteNote(second.Id) && store.Due(now).All(note => note.Id != second.Id), "delete removes pending reminders");
+            Ensure(store.DeleteNote(second.Id).First().Note.Id == second.Id &&
+                store.Due(now).All(note => note.Id != second.Id), "trash removes pending reminders");
             var oldDirectory = Path.Combine(folder, "from-0.1");
             Directory.CreateDirectory(oldDirectory);
             var oldJson = System.Text.Json.JsonSerializer.SerializeToNode(store.State, NoteStore.Json)!.AsObject();
@@ -98,6 +99,43 @@ internal static class StoreTests
                 throw new InvalidOperationException("A shortcut reached the shell.");
             }
             catch (InvalidDataException) { }
+            var pair = new[] { first.Id, store.Save(input with { Title = "Пакетный тест" }, now).Id };
+            var target = store.SaveGroup(new(null, "Пакетная группа"));
+            var sourceNote = store.State.Notes.Single(note => note.Id == first.Id);
+            Ensure(store.ChangeNotes(new(pair, "move", target.Id, null)) == 2, "batch moves both notes");
+            Ensure(store.ChangeNotes(new(pair, "priority", null, "high")) == 2, "batch changes both priorities");
+            store = new NoteStore(folder);
+            Ensure(store.State.Notes.All(note => note.GroupId == target.Id && note.Priority == "high"),
+                "batch changes persist across reopening");
+            var kept = store.State.Notes.Single(note => note.Id == first.Id);
+            Ensure(kept.Created == sourceNote.Created && kept.Reminder == sourceNote.Reminder &&
+                kept.Files.SequenceEqual(sourceNote.Files), "move and priority preserve note data");
+            try
+            {
+                store.ChangeNotes(new([first.Id, Guid.NewGuid()], "delete", null, null));
+                throw new InvalidOperationException("Batch with a nonexistent note succeeded.");
+            }
+            catch (InvalidDataException) { }
+            Ensure(store.State.Notes.Length == 2, "invalid batch leaves all notes untouched");
+            Ensure(store.ChangeNotes(new(pair, "delete", null, null)) == 2 &&
+                store.Due(now.AddDays(1)).Length == 0, "bulk delete clears both reminders");
+            store.PinGroup(new(target.Id, true));
+            store = new NoteStore(folder);
+            Ensure(store.State.Groups.Single(group => group.Id == target.Id).Pinned, "group pin survives reopening");
+            store.CleanupDraftFiles();
+            Ensure(File.Exists(store.PathFor(attachment.Id)), "trashed attachments retained");
+            var restored = store.RestoreNote(first.Id);
+            Ensure(restored.GroupId == target.Id && restored.Created == first.Created &&
+                restored.Files.SequenceEqual([attachment.Id]), "restore retains note identity and attachments");
+            var duplicate = store.CopyNote(first.Id, now.AddMinutes(1));
+            Ensure(duplicate.Id != first.Id && duplicate.Title.EndsWith(" (копия)") && duplicate.Reminder is null &&
+                duplicate.Deadline == restored.Deadline && duplicate.Files.SequenceEqual(restored.Files), "copy avoids duplicate reminders");
+            var temporaryIds = Enumerable.Range(0, 7).Select(index =>
+                store.Save(input with { Title = $"Корзина {index}" }, now).Id).ToArray();
+            store.ChangeNotes(new(temporaryIds, "delete", null, null));
+            store = new NoteStore(folder);
+            Ensure(store.State.Trash.Select(entry => entry.Note.Id).SequenceEqual(temporaryIds.Reverse().Take(5)),
+                "trash stores only the most recent five notes, across restart");
             return 0;
         }
         catch (Exception error)

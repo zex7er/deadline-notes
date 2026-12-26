@@ -1,6 +1,6 @@
 import { Editor, Extension } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
-import { deadlineFor, editorDocument, localInput, reminderFor, summary } from "./model.js";
+import { deadlineFor, editorDocument, isOverdue, localInput, orderedNotes, reminderFor, summary } from "./model.js";
 
 const root = document.querySelector("#notes-preview");
 const form = root.querySelector(".np-editor");
@@ -17,6 +17,19 @@ let viewedFile = null;
 const groupEditor = root.querySelector(".np-group-editor");
 const confirmDialog = root.querySelector(".np-confirm");
 const listKind = root.querySelector(".np-list-kind select");
+const list = root.querySelector(".np-items");
+const trashDialog = root.querySelector(".np-trash");
+const priorityFilter = root.querySelector(".np-priority-filter");
+const selectionToggle = root.querySelector(".np-select-mode");
+const batchPanel = root.querySelector(".np-batch");
+const batchKind = root.querySelector(".np-batch-kind");
+const batchGroup = root.querySelector(".np-batch-group");
+const batchPriority = root.querySelector(".np-batch-priority");
+const batchApply = root.querySelector(".np-batch-apply");
+const batchDelete = root.querySelector(".np-batch-delete");
+const selectVisible = root.querySelector(".np-select-visible");
+const selectedNotes = new Set();
+const noteDragType = "application/x-deadline-notes";
 const bridge = window.chrome?.webview;
 const limits = { file: 12 * 1024 * 1024, count: 32 };
 const requests = new Map();
@@ -36,6 +49,10 @@ const button = (text, className = "") => {
 let ticket = 0;
 let notes = [];
 let groups = [];
+let overdueOpen = false;
+let tabDeadlineTimer;
+let selecting = false;
+let draggedNote = null;
 let current = null;
 let draftFiles = [];
 let revision = 0;
@@ -184,6 +201,7 @@ function noteCard(note) {
     const row = document.createElement("div");
     row.className = "np-note-row";
     const card = button("", "np-note");
+    card.dataset.noteId = note.id;
     card.setAttribute("aria-pressed", String(current?.id === note.id));
     const header = document.createElement("span");
     header.className = "np-note-head";
@@ -200,13 +218,48 @@ function noteCard(note) {
     due.className = "np-date";
     due.textContent = note.deadline ? "Дедлайн · " + displayDate(note.deadline) : "Без дедлайна";
     card.append(header, snippet, due);
-    card.addEventListener("click", () => openNote(note));
+    card.addEventListener("click", () => {
+      if (!selecting) { openNote(note); return; }
+      if (busy) return;
+      if (selectedNotes.has(note.id)) selectedNotes.delete(note.id);
+      else selectedNotes.add(note.id);
+      syncSelection();
+    });
+    if (selecting) {
+      row.append(card);
+      return row;
+    }
+    card.draggable = groups.length > 0;
+    card.addEventListener("dragstart", event => {
+      if (busy || !event.dataTransfer || (event.target instanceof HTMLImageElement)) {
+        event.preventDefault();
+        return;
+      }
+      draggedNote = note.id;
+      event.dataTransfer.setData(noteDragType, note.id);
+      event.dataTransfer.effectAllowed = "move";
+      card.classList.add("np-note-dragging");
+    });
+    card.addEventListener("dragend", clearNoteDrag);
     const menu = document.createElement("details");
     menu.className = "np-note-menu";
     const trigger = document.createElement("summary");
     trigger.textContent = "⋮";
     trigger.setAttribute("aria-label", "Действия: " + note.title);
     const actions = document.createElement("div");
+    const copy = button("Копировать задачу", "np-menu-copy");
+    copy.addEventListener("click", async () => {
+      menu.open = false;
+      if (busy) return;
+      busy = true;
+      try {
+        const duplicate = await request("copyNote", note.id);
+        notes.unshift(duplicate);
+        listStatus();
+        renderList();
+      } catch (error) { listStatus(error); }
+      finally { busy = false; syncSelection(); }
+    });
     const remove = button("Удалить заметку", "np-menu-remove");
     remove.addEventListener("click", () => {
       menu.open = false;
@@ -222,7 +275,7 @@ function noteCard(note) {
         trigger.focus();
       }
     });
-    actions.append(remove);
+    actions.append(copy, remove);
     menu.append(trigger, actions);
     row.append(card, menu);
     return row;
@@ -231,24 +284,111 @@ root.addEventListener("click", event => {
   if (!event.target.closest(".np-note-menu")) root.querySelectorAll(".np-note-menu[open]").forEach(menu => { menu.open = false; });
 });
 
+function clearNoteDrag() {
+  draggedNote = null;
+  root.querySelectorAll(".np-note-dragging,.np-group-drop").forEach(element =>
+    element.classList.remove("np-note-dragging", "np-group-drop"));
+}
+
+function enableDrop(section, groupId) {
+  section.dataset.dropGroup = groupId ?? "";
+  const canDrop = event => !selecting && !busy && draggedNote &&
+    Array.from(event.dataTransfer?.types || []).includes(noteDragType) &&
+    notes.some(note => note.id === draggedNote && (note.groupId ?? null) !== groupId);
+  section.addEventListener("dragover", event => {
+    if (!canDrop(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    section.classList.add("np-group-drop");
+  });
+  section.addEventListener("dragleave", event => {
+    if (!section.contains(event.relatedTarget)) section.classList.remove("np-group-drop");
+  });
+  section.addEventListener("drop", event => {
+    if (!canDrop(event)) return;
+    event.preventDefault();
+    const id = event.dataTransfer.getData(noteDragType);
+    if (id !== draggedNote) { clearNoteDrag(); return; }
+    clearNoteDrag();
+    void runBatch({ ids: [id], action: "move", groupId });
+  });
+}
+
+function syncSelection() {
+  const visible = Array.from(list.querySelectorAll(".np-note"));
+  let visibleSelected = 0;
+  for (const card of visible) {
+    const selected = selectedNotes.has(card.dataset.noteId);
+    card.dataset.multi = String(selecting);
+    card.setAttribute("aria-pressed", String(selecting ? selected : current?.id === card.dataset.noteId));
+    if (selected) visibleSelected++;
+  }
+  const hidden = selectedNotes.size - visibleSelected;
+  batchPanel.querySelector(".np-batch-count").textContent =
+    "Выбрано: " + selectedNotes.size + (hidden ? " · скрыто: " + hidden : "");
+  const none = busy || selectedNotes.size === 0;
+  batchApply.disabled = none || (batchKind.value === "move" && !batchGroup.value);
+  batchDelete.disabled = none;
+  selectVisible.disabled = busy || visible.length === 0;
+  const allVisible = visible.length > 0 && visibleSelected === visible.length;
+  selectVisible.textContent = allVisible ? "Снять выбор видимых" : "Выбрать видимые";
+}
+
+function updateBatchGroups() {
+  const previous = batchGroup.value;
+  batchGroup.replaceChildren(new Option("Куда перенести", ""), new Option("Без группы", "ungrouped"));
+  for (const group of groups) batchGroup.add(new Option(group.name, group.id));
+  batchGroup.value = Array.from(batchGroup.options).some(option => option.value === previous) ? previous : "";
+}
+
 function renderList() {
-  const list = root.querySelector(".np-items");
   list.replaceChildren();
-  const ungrouped = notes.filter(note => !note.groupId);
-  if (groups.length && ungrouped.length) {
+  root.querySelector(".np-note-count").textContent = "⋅ " + notes.length;
+  const now = Date.now();
+  const overdue = notes.filter(note => isOverdue(note, now));
+  const currentNotes = notes.filter(note => !isOverdue(note, now));
+  const ordered = orderedNotes(currentNotes, priorityFilter.value);
+  appendOverdueDrawer(overdue);
+  clearTimeout(tabDeadlineTimer);
+  const next = notes.reduce((nearest, note) => {
+    const due = Date.parse(note.deadline);
+    return due > now ? Math.min(nearest, due) : nearest;
+  }, Infinity);
+  tabDeadlineTimer = setTimeout(renderList, Math.max(100, Math.min(60_000, next - now)));
+  const byGroup = new Map([[null, []]]);
+  for (const note of ordered) {
+    const id = note.groupId ?? null;
+    if (!byGroup.has(id)) byGroup.set(id, []);
+    byGroup.get(id).push(note);
+  }
+  const totals = new Map();
+  for (const note of currentNotes) {
+    const id = note.groupId ?? null;
+    totals.set(id, (totals.get(id) || 0) + 1);
+  }
+  const ungrouped = byGroup.get(null);
+  function appendUngrouped() {
+    if (!groups.length) { list.append(...ungrouped.map(noteCard)); return; }
+    const section = document.createElement("section");
+    section.className = "np-ungrouped-section";
     const heading = document.createElement("h3");
     heading.className = "np-ungrouped";
-    heading.textContent = "Без группы";
-    list.append(heading);
+    heading.textContent = "Без группы · " + (totals.get(null) || 0);
+    section.append(heading, ...ungrouped.map(noteCard));
+    enableDrop(section, null);
+    list.append(section);
   }
-  list.append(...ungrouped.map(noteCard));
-  for (const group of groups) {
+  const shownGroups = [...groups].sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  if (!shownGroups.some(group => group.pinned)) appendUngrouped();
+  for (const group of shownGroups) {
+    if (!group.pinned && shownGroups.some(item => item.pinned) && !list.querySelector(".np-ungrouped-section")) appendUngrouped();
     const section = document.createElement("section");
     section.className = "np-group";
     const header = document.createElement("div");
     header.className = "np-group-bar";
-    const members = notes.filter(note => note.groupId === group.id);
-    const heading = button((group.collapsed ? "▸ " : "▾ ") + group.name + " · " + members.length, "np-group-toggle");
+    section.classList.toggle("np-pinned-group", Boolean(group.pinned));
+    const members = byGroup.get(group.id) || [];
+    const heading = button((group.collapsed ? "▸ " : "▾ ") + group.name + " · " + (totals.get(group.id) || 0), "np-group-toggle");
     heading.setAttribute("aria-expanded", String(!group.collapsed));
     heading.setAttribute("aria-controls", "notes-group-" + group.id);
     heading.addEventListener("click", async () => {
@@ -273,15 +413,142 @@ function renderList() {
       renderGroupOptions(fields.group.value);
       renderList();
     }));
-    header.append(heading, rename, remove);
+    const pin = button("", "np-group-pin");
+    const icon = document.createElement("span");
+    icon.className = "np-system-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.textContent = "\uE718";
+    pin.append(icon);
+    pin.title = (group.pinned ? "Открепить" : "Закрепить") + " группу " + group.name;
+    pin.setAttribute("aria-label", pin.title);
+    pin.setAttribute("aria-pressed", String(Boolean(group.pinned)));
+    pin.addEventListener("click", async () => {
+      pin.disabled = true;
+      try {
+        group.pinned = await request("pinGroup", { id: group.id, pinned: !group.pinned });
+        listStatus();
+        renderList();
+        document.getElementById("notes-group-" + group.id)?.parentElement?.querySelector(".np-group-pin")?.focus({ preventScroll: true });
+      } catch (error) { listStatus(error); pin.disabled = false; }
+    });
+    header.append(heading, pin, rename, remove);
     const content = document.createElement("div");
     content.id = "notes-group-" + group.id;
     content.className = "np-group-items";
     content.hidden = group.collapsed;
     if (!group.collapsed) content.append(...members.map(noteCard));
     section.append(header, content);
+    enableDrop(section, group.id);
     list.append(section);
   }
+  if (shownGroups.every(group => group.pinned) && shownGroups.length) appendUngrouped();
+  if (priorityFilter.value && !ordered.length && !orderedNotes(overdue, priorityFilter.value).length) {
+    const empty = document.createElement("p");
+    empty.className = "np-filter-empty";
+    empty.textContent = "Заметок с этим приоритетом нет.";
+    list.append(empty);
+  }
+  updateBatchGroups();
+  syncSelection();
+}
+
+priorityFilter.addEventListener("change", renderList);
+function appendOverdueDrawer(overdue) {
+  const drawer = document.createElement("details");
+  drawer.className = "np-overdue-drawer";
+  drawer.open = overdueOpen;
+  const heading = document.createElement("summary");
+  heading.textContent = "Просроченные ⋅ " + overdue.length;
+  const contents = document.createElement("div");
+  contents.className = "np-overdue-items";
+  function renderDrawer() {
+    contents.replaceChildren();
+    if (!drawer.open) return;
+    const matches = orderedNotes(overdue, priorityFilter.value);
+    if (matches.length) contents.append(...matches.map(noteCard));
+    else contents.append(Object.assign(document.createElement("p"), {
+      className: "np-filter-empty",
+      textContent: overdue.length ? "Нет просроченных задач с выбранным приоритетом." : "Просроченных заметок нет."
+    }));
+  }
+  drawer.append(heading, contents);
+  renderDrawer();
+  drawer.addEventListener("toggle", () => {
+    if (!drawer.isConnected || overdueOpen === drawer.open) return;
+    overdueOpen = drawer.open;
+    renderDrawer();
+    syncSelection();
+  });
+  list.append(drawer);
+}
+selectionToggle.addEventListener("click", () => {
+  if (busy) return;
+  selecting = !selecting;
+  if (!selecting) selectedNotes.clear();
+  selectionToggle.textContent = selecting ? "Готово" : "Выбрать";
+  selectionToggle.setAttribute("aria-pressed", String(selecting));
+  batchPanel.hidden = !selecting;
+  renderList();
+});
+selectVisible.addEventListener("click", () => {
+  if (busy) return;
+  const visible = Array.from(list.querySelectorAll(".np-note"), card => card.dataset.noteId);
+  const deselect = visible.every(id => selectedNotes.has(id));
+  for (const id of visible) {
+    if (deselect) selectedNotes.delete(id);
+    else selectedNotes.add(id);
+  }
+  syncSelection();
+});
+batchKind.addEventListener("change", () => {
+  batchGroup.hidden = batchKind.value !== "move";
+  batchPriority.hidden = batchKind.value !== "priority";
+  syncSelection();
+});
+batchGroup.addEventListener("change", syncSelection);
+batchApply.addEventListener("click", () => {
+  if (batchApply.disabled) return;
+  const ids = [...selectedNotes];
+  if (batchKind.value === "move")
+    void runBatch({ ids, action: "move", groupId: batchGroup.value === "ungrouped" ? null : batchGroup.value });
+  else void runBatch({ ids, action: "priority", priority: batchPriority.value });
+});
+batchDelete.addEventListener("click", () => {
+  if (batchDelete.disabled) return;
+  const ids = [...selectedNotes];
+  confirmRemoval("Переместить выбранные заметки в корзину?", `Выбрано: ${ids.length}. В корзине остаются только 5 последних удалённых заметок.`,
+    () => applyBatch({ ids, action: "delete" }));
+});
+
+async function applyBatch(data) {
+  const count = await request("changeNotes", data);
+  const ids = new Set(data.ids);
+  if (data.action === "delete") {
+    notes = notes.filter(note => !ids.has(note.id));
+    for (const id of ids) selectedNotes.delete(id);
+    if (current && ids.has(current.id)) { select(notes[0] ?? null); return count; }
+  } else {
+    const changes = data.action === "move" ? { groupId: data.groupId } : { priority: data.priority };
+    notes = notes.map(note => ids.has(note.id) ? { ...note, ...changes } : note);
+    if (current && ids.has(current.id)) {
+      current = { ...current, ...changes };
+      if (data.action === "move") fields.group.value = data.groupId ?? "";
+      else { fields.priority.value = data.priority; updateReminder(); }
+    }
+  }
+  renderList();
+  return count;
+}
+
+async function runBatch(data) {
+  if (busy || !data.ids.length) return;
+  busy = true;
+  syncSelection();
+  try {
+    await applyBatch(data);
+    listStatus();
+  } catch (error) { listStatus(error); }
+  finally { busy = false; syncSelection(); }
 }
 
 function renderGroupOptions(selected) {
@@ -365,21 +632,60 @@ confirmDialog.querySelector("form").addEventListener("submit", async event => {
   if (busy || !removal) return;
   busy = true;
   const action = removal;
+  removal = null;
   confirmDialog.close();
   try { await action(); listStatus(); }
   catch (error) { listStatus(error); }
-  finally { busy = false; }
+  finally { busy = false; syncSelection(); }
 });
 function removeNote(id) {
   if (!id) return;
-  confirmRemoval("Удалить заметку?", "Заметка будет удалена вместе с её напоминанием.", async () => {
-    if (!await request("deleteNote", id)) return;
+  confirmRemoval("Переместить заметку в корзину?", "В корзине остаются только 5 последних удалённых заметок.", async () => {
+    await request("deleteNote", id);
     notes = notes.filter(note => note.id !== id);
+    selectedNotes.delete(id);
     if (current?.id === id) select(notes[0] ?? null);
     else renderList();
   });
 }
 root.querySelector(".np-note-delete").addEventListener("click", () => removeNote(current?.id));
+
+async function showTrash() {
+  const content = trashDialog.querySelector(".np-trash-body");
+  const status = trashDialog.querySelector(".np-trash-status");
+  status.textContent = "";
+  const discarded = await request("readTrash");
+  content.replaceChildren();
+  if (!discarded.length) content.textContent = "Корзина пуста.";
+  for (const entry of discarded) {
+    const row = document.createElement("div");
+    row.className = "np-trash-row";
+    const title = document.createElement("span");
+    title.textContent = entry.note.title;
+    const restore = button("Восстановить", "np-trash-restore");
+    restore.addEventListener("click", async () => {
+      if (busy) return;
+      busy = restore.disabled = true;
+      try {
+        const restored = await request("restoreNote", entry.note.id);
+        notes.unshift(restored);
+        renderList();
+        await showTrash();
+        trashDialog.querySelector(".np-trash-close").focus();
+      } catch (error) { status.textContent = error.message; }
+      finally { busy = restore.disabled = false; syncSelection(); }
+    });
+    row.append(title, restore);
+    content.append(row);
+  }
+}
+
+root.querySelector(".np-trash-open").addEventListener("click", async () => {
+  if (busy || trashDialog.open) return;
+  try { await showTrash(); trashDialog.showModal(); }
+  catch (error) { listStatus(error); }
+});
+trashDialog.querySelector(".np-trash-close").addEventListener("click", () => trashDialog.close());
 
 function resizeImage(next, x, y) {
   if (!viewImage.naturalWidth || !viewStage.clientWidth) return;
@@ -670,6 +976,7 @@ const observer = new ResizeObserver(() => resize(drag ? split : preferredSplit))
 observer.observe(layout);
 
 window.addEventListener("pagehide", () => {
+  clearTimeout(tabDeadlineTimer);
   observer.disconnect();
   viewObserver.disconnect();
   bridge?.removeEventListener("message", accept);
