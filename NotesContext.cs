@@ -18,16 +18,36 @@ internal sealed class NotesContext : ApplicationContext
     {
         _store = store;
         _directory = directory;
-        _store.CleanupDraftFiles();
+        TryCleanup();
         _menu.Items.Add("Открыть заметки", null, (_, _) => OpenEditor());
-        _menu.Items.Add("Выход", null, (_, _) => ExitThread());
+        _menu.Items.Add("Выход", null, (_, _) => RequestExit());
         _tray = new NotifyIcon { Text = "Заметки", Icon = NotesIcon.Shared, ContextMenuStrip = _menu, Visible = true };
         _tray.DoubleClick += (_, _) => OpenEditor();
         _timer.Tick += (_, _) => CheckReminders();
         _timer.Start();
         OpenEditor();
         CheckReminders();
+        if (_store.RecoveredFromBackup)
+            _tray.ShowBalloonTip(10000, "Заметки", "Хранилище восстановлено из резервной копии. Проверьте последние изменения.", ToolTipIcon.Warning);
     }
+
+    private void TryCleanup()
+    {
+        try { _store.CleanupDraftFiles(); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException) { }
+    }
+
+    // Do not stop reminders until the editor confirms that its draft is safe.
+    private void RequestExit()
+    {
+        if (_editor is null) { ExitThread(); return; }
+        var editor = _editor;
+        editor.FormClosed -= FinishExit;
+        editor.FormClosed += FinishExit;
+        editor.Close();
+    }
+
+    private void FinishExit(object? sender, FormClosedEventArgs args) => ExitThread();
 
     private void OpenEditor()
     {
@@ -39,11 +59,11 @@ internal sealed class NotesContext : ApplicationContext
         }
         var editor = new EditorWindow(_store, _directory, CheckReminders);
         _editor = editor;
+        editor.CloseFailed += () => editor.FormClosed -= FinishExit;
         editor.FormClosed += (_, _) =>
         {
             _editor = null;
-            try { _store.CleanupDraftFiles(); }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+            TryCleanup();
         };
         editor.Show();
     }
@@ -84,7 +104,7 @@ internal sealed class NotesContext : ApplicationContext
     {
         if (note.Reminder is not { } expected) return;
         try { _store.Acknowledge(note.Id, expected, DateTimeOffset.UtcNow); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             MessageBox.Show("Подтверждение не удалось сохранить. Напоминание остаётся открытым.", "Заметки");
         }
@@ -242,6 +262,9 @@ internal sealed class ReminderWindow : Form
             Math.Clamp(window.Y, bounds.Top, bounds.Bottom - size.Height), size.Width, size.Height);
     }
 
+    internal static Size MeasuredSize(int height, int dpi) =>
+        new((int)Math.Round(470 * (dpi / 96d)), (int)Math.Round(height * (dpi / 96d)));
+
     internal void PositionOnMonitor(Screen? destination = null)
     {
         if (IsDisposed || _dragStart is not null) return;
@@ -253,7 +276,7 @@ internal sealed class ReminderWindow : Form
             // Reserve the entire drawer at once. Resizing the top-level rounded HWND on every tick flickers.
             if (group.Count() > 1) height += 30 + (_expanded[group.Key] || _drawerHeight[group.Key] > 0 ? ExtraHeight : 0);
         }
-        var size = new Size(ScaleToMonitor(470), ScaleToMonitor(height));
+        var size = MeasuredSize(height, DeviceDpi);
         var target = _positionChosen ? KeepOnScreen(screen.WorkingArea, new Rectangle(Location, size)) : CenterIn(screen.Bounds, size);
         ApplyWindowBounds(target);
         if (_lastDpi != DeviceDpi)

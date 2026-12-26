@@ -19,6 +19,69 @@ internal sealed class EditorWindow : Form
     private readonly Func<string[]?>? _testFilePicker;
     private readonly AttachmentUiTestHooks? _testAttachments;
     private bool _dialogPending;
+    private bool _closing, _canClose;
+    internal event Action? CloseFailed;
+    private int _imports;
+
+    // Closing must wait for the renderer to persist the latest edits, including file IDs.
+    protected override async void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (_canClose || !_ready.Task.IsCompletedSuccessfully)
+        {
+            base.OnFormClosing(e);
+            return;
+        }
+        e.Cancel = true;
+        if (_closing) return;
+        _closing = true;
+        await Task.Yield();
+        if (!IsDisposed && await FlushDraftAsync() && !IsDisposed)
+        {
+            _canClose = true;
+            Close();
+            return;
+        }
+        _closing = false;
+        if (!_dialogPending && _imports == 0 && !IsDisposed && ShowInTaskbar &&
+            MessageBox.Show(this, "Черновик не удалось сохранить. Повторите закрытие после завершения операции. Закрыть сейчас с потерей последних изменений?",
+                "Заметки", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+        {
+            _canClose = true;
+            Close();
+            return;
+        }
+        CloseFailed?.Invoke();
+    }
+
+    private async Task<bool> FlushDraftAsync()
+    {
+        if (_dialogPending || _imports != 0) return false;
+        var browser = _view.CoreWebView2;
+        try
+        {
+            await browser.ExecuteScriptAsync("""
+                window.closeStatus = null;
+                Promise.resolve().then(() => window.flushDraftForClose()).then(
+                    ok => window.closeStatus = !!ok, () => window.closeStatus = false);
+                """).WaitAsync(TimeSpan.FromSeconds(5));
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (!IsDisposed && clock.Elapsed < TimeSpan.FromSeconds(15))
+            {
+                var response = await browser.ExecuteScriptAsync("window.closeStatus").WaitAsync(TimeSpan.FromSeconds(3));
+                if (response == "true") return true;
+                if (response == "false") break;
+                await Task.Delay(25);
+            }
+
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or TimeoutException or System.Runtime.InteropServices.COMException) { }
+        if (!IsDisposed)
+        {
+            try { await browser.ExecuteScriptAsync("window.cancelDraftClose?.()").WaitAsync(TimeSpan.FromSeconds(2)); }
+            catch (Exception ex) when (ex is InvalidOperationException or TimeoutException or System.Runtime.InteropServices.COMException) { }
+        }
+        return false;
+    }
     private readonly TaskCompletionSource<CoreWebView2> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal Task<CoreWebView2> Ready => _ready.Task;
     private static readonly HashSet<string> UiAssets = ["/index.html", "/notes.css", "/bundle.js", "/icon.png"];
@@ -44,7 +107,16 @@ internal sealed class EditorWindow : Form
     {
         try
         {
-            var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: Path.Combine(_directory, "webview"));
+            // Restrict this profile only. Never change the system proxy, firewall or Edge policies.
+            var options = new CoreWebView2EnvironmentOptions
+            {
+                IsCustomCrashReportingEnabled = true,
+                ExclusiveUserDataFolderAccess = true,
+                AdditionalBrowserArguments = "--disable-background-networking --disable-sync --disable-quic --disable-component-update " +
+                    "--disable-domain-reliability --disable-breakpad --dns-prefetch-disable --no-pings " +
+                    "--proxy-server=http://offline.invalid:80 --proxy-bypass-list=<-loopback> --host-resolver-rules=\"MAP * ~NOTFOUND\""
+            };
+            var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: Path.Combine(_directory, "webview"), options: options);
             if (IsDisposed) return;
             await _view.EnsureCoreWebView2Async(environment);
             if (IsDisposed) return;
@@ -160,7 +232,7 @@ internal sealed class EditorWindow : Form
         }
     }
 
-    private void Message(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
+    private async void Message(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
         if (args.Source != Entry || _view.CoreWebView2.Source != Entry) return;
         int ticket = 0;
@@ -175,24 +247,26 @@ internal sealed class EditorWindow : Form
             var body = root.TryGetProperty("data", out var data) ? data : default;
             if (action == "pick")
             {
-                AfterWebMessage(ticket, Pick);
+                AfterWebMessage(ticket, async () => await Pick());
                 return;
             }
             if (action == "export")
             {
                 var id = body.GetGuid();
-                AfterWebMessage(ticket, () => Export(id));
+                AfterWebMessage(ticket, () => Task.FromResult<object?>(Export(id)));
                 return;
             }
             if (action == "openFile")
             {
                 var id = body.GetGuid();
-                AfterWebMessage(ticket, () => OpenFile(id));
+                AfterWebMessage(ticket, () => Task.FromResult<object?>(OpenFile(id)));
                 return;
             }
             object? result = action switch
             {
                 "read" => _store.State,
+                "readDraft" => _store.ReadDraft(),
+                "writeDraft" => _store.WriteDraft(body.GetString()),
                 "save" => Save(body.Deserialize<NoteInput>(NoteStore.Json) ?? throw new InvalidDataException()),
                 "deleteNote" => DeleteNote(body.GetGuid()),
                 "changeNotes" => ChangeNotes(body.Deserialize<NoteBatch>(NoteStore.Json) ?? throw new InvalidDataException()),
@@ -204,7 +278,7 @@ internal sealed class EditorWindow : Form
                 "collapseGroup" => _store.CollapseGroup(body.Deserialize<GroupCollapse>(NoteStore.Json) ?? throw new InvalidDataException()),
                 "pinGroup" => _store.PinGroup(body.Deserialize<GroupPin>(NoteStore.Json) ?? throw new InvalidDataException()),
                 "resize" => SaveSplit(body.GetDouble()),
-                "attach" => Attach(body),
+                "attach" => await Attach(body),
                 "copyPicture" => CopyPicture(body.GetGuid()),
                 "copyRaster" => CopyRaster(body),
                 _ => throw new InvalidDataException("Неизвестная команда.")
@@ -220,7 +294,7 @@ internal sealed class EditorWindow : Form
     }
 
     /// <summary>Opens native dialogs after the WebView2 event returns to avoid nested event dispatch.</summary>
-    private void AfterWebMessage(int ticket, Func<object?> operation)
+    private void AfterWebMessage(int ticket, Func<Task<object?>> operation)
     {
         if (_dialogPending)
         {
@@ -229,11 +303,11 @@ internal sealed class EditorWindow : Form
         }
         _dialogPending = true;
         // Schedule the modal operation on the UI message loop, outside WebMessageReceived.
-        BeginInvoke((Action)(() =>
+        BeginInvoke((Action)(async () =>
         {
             try
             {
-                if (!IsDisposed) Respond(ticket, operation(), null);
+                if (!IsDisposed) Respond(ticket, await operation(), null);
             }
             catch (InvalidDataException error) { Respond(ticket, null, error.Message); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException or System.ComponentModel.Win32Exception)
@@ -294,7 +368,7 @@ internal sealed class EditorWindow : Form
 
     private sealed record PickResult(Attachment[] Files, string[] Errors);
 
-    private PickResult Pick()
+    private async Task<PickResult> Pick()
     {
         var paths = _testFilePicker is null ? PickFromWindows() : _testFilePicker();
         if (paths is null) return new([], []);
@@ -306,8 +380,12 @@ internal sealed class EditorWindow : Form
             var name = Path.GetFileName(path);
             try
             {
-                using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                results.Add(_store.Import(name, input));
+                using var input = await Task.Run(() =>
+                {
+                    WindowsAttachments.CheckLocal(path);
+                    return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                });
+                results.Add(await _store.ImportAsync(name, input));
             }
             catch (InvalidDataException error) { errors.Add($"{name} · {error.Message}"); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -324,13 +402,18 @@ internal sealed class EditorWindow : Form
         return picker.ShowDialog(this) == DialogResult.OK ? picker.FileNames : null;
     }
 
-    private Attachment Attach(JsonElement item)
+    private async Task<Attachment> Attach(JsonElement item)
     {
         var base64 = item.GetProperty("base64").GetString() ?? throw new InvalidDataException();
         if (base64.Length > NoteStore.TransferLimit / 3 * 4) throw new InvalidDataException("Вставляемый файл больше 12 МБ.");
-        var payload = Convert.FromBase64String(base64);
-        using var input = new MemoryStream(payload, writable: false);
-        return _store.Import(item.GetProperty("name").GetString() ?? "Вложение", input);
+        _imports++;
+        try
+        {
+            var payload = await Task.Run(() => Convert.FromBase64String(base64));
+            using var input = new MemoryStream(payload, writable: false);
+            return await _store.ImportAsync(item.GetProperty("name").GetString() ?? "Вложение", input);
+        }
+        finally { _imports--; }
     }
 
     private bool Export(Guid id)
@@ -344,7 +427,7 @@ internal sealed class EditorWindow : Form
             path = picker.ShowDialog(this) == DialogResult.OK ? picker.FileName : null;
         }
         if (path is null) return false;
-        File.Copy(_store.PathFor(id), path, overwrite: true);
+        WindowsAttachments.Export(_store.PathFor(id), path, _directory);
         return true;
     }
 

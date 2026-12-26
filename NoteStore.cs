@@ -9,7 +9,14 @@ internal sealed record Note(Guid Id, string Title, string Body, string Priority,
 internal sealed record Attachment(Guid Id, string Name, long Size, string? ImageType);
 internal sealed record NoteGroup(Guid Id, string Name, bool Collapsed, bool Pinned = false);
 internal sealed record DeletedNote(Note Note, DateTimeOffset DeletedAt);
-internal sealed record NotesState(Note[] Notes, Attachment[] Attachments, double Split, NoteGroup[] Groups, DeletedNote[] Trash);
+internal sealed record NotesState(Note[] Notes, Attachment[] Attachments, double Split, NoteGroup[] Groups, DeletedNote[] Trash)
+{
+    // Only blobs explicitly retired from a known index may be removed on a later retry.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid[]? PendingCleanup { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PreserveImports { get; init; }
+}
 internal sealed record NoteInput(Guid? Id, string Title, string Body, string Priority,
     DateTimeOffset? Deadline, DateTimeOffset? Reminder, Guid[] Files, int ReminderAmount, string ReminderUnit,
     Guid? GroupId = null);
@@ -18,33 +25,73 @@ internal sealed record GroupCollapse(Guid Id, bool Collapsed);
 internal sealed record GroupPin(Guid Id, bool Pinned);
 internal sealed record NoteBatch(Guid[] Ids, string Action, Guid? GroupId, string? Priority);
 
-internal sealed class NoteStore
+internal sealed partial class NoteStore
 {
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { MaxDepth = 40 };
     internal const int TransferLimit = 12 * 1024 * 1024;
     internal const long FileLimit = 64L * 1024 * 1024;
     private const int StateLimit = 32 * 1024 * 1024;
+    // At most 4,000 active notes can add an acknowledgement timestamp.
+    private const int RecoveryLimit = StateLimit + 1024 * 1024;
     private static readonly Regex UnsafeNameCharacters = new(@"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", RegexOptions.Compiled);
     private readonly string _statePath;
     private readonly string _fileDirectory;
+    private readonly string _backupPath;
+    private readonly string _draftPath;
+    private readonly HashSet<Guid> _importsInProgress = [];
+    private HashSet<Guid> _backupFiles = [];
+    private bool _backupReferencesUnknown;
+    private int _stateBytes;
     internal NotesState State { get; private set; }
+    internal bool RecoveredFromBackup { get; }
+    internal bool BackupIsCurrent { get; private set; }
 
     internal NoteStore(string directory)
     {
         Directory.CreateDirectory(directory);
         _statePath = Path.Combine(directory, "notes.json");
+        _backupPath = _statePath + ".bak";
+        _draftPath = Path.Combine(directory, "draft.json");
         _fileDirectory = Path.Combine(directory, "files");
         Directory.CreateDirectory(_fileDirectory);
-        if (File.Exists(_statePath))
+        var primary = ReadSnapshot(_statePath, out var damagedPrimary);
+        Snapshot? backup = null;
+        var damagedBackup = false;
+        try { backup = ReadSnapshot(_backupPath, out damagedBackup, primary); }
+        catch (Exception error) when (primary is not null && error is IOException or UnauthorizedAccessException)
         {
-            if (new FileInfo(_statePath).Length > StateLimit) throw new InvalidDataException();
-            using var input = File.OpenRead(_statePath);
-            var stored = JsonSerializer.Deserialize<NotesState>(input, Json) ?? throw new InvalidDataException();
-            if (stored.Notes is null || stored.Attachments is null) throw new InvalidDataException();
-            // Older versions did not store groups or a recycle bin.
-            State = stored with { Groups = stored.Groups ?? [], Trash = (stored.Trash ?? []).Take(5).ToArray() };
+            _backupReferencesUnknown = true;
         }
-        else State = new([], [], 36, [], []);
+        if (backup is { } saved)
+            _backupFiles = ReferencedFiles(saved.State);
+        if (primary is { } current)
+        {
+            (State, _stateBytes) = (current.State, current.Bytes.Length);
+            BackupIsCurrent = ReferenceEquals(backup, current) &&
+                HasBackupFiles(current.State);
+            if (!BackupIsCurrent) WriteBackup(current.Bytes, State);
+        }
+        else if (backup is { } recovery && HasBackupFiles(recovery.State))
+        {
+            var preserved = damagedPrimary
+                ? Path.Combine(directory, $"notes.corrupt-{Guid.NewGuid():N}.json")
+                : null;
+            // A stale backup may list an import made just before the lost save. Never
+            // infer deletion from it. Leave unclaimed blobs on disk for manual recovery.
+            var recovered = recovery.State with { PreserveImports = true, PendingCleanup = null };
+            var restored = JsonSerializer.SerializeToUtf8Bytes(recovered, Json);
+            if (restored.Length > RecoveryLimit) throw new InvalidDataException("Слишком большой объём восстановленных данных.");
+            WriteAtomically(_statePath, restored, preserved);
+            (State, _stateBytes) = (recovered, restored.Length);
+            RecoveredFromBackup = true;
+            WriteBackup(restored, recovered);
+        }
+        else
+        {
+            if (damagedPrimary || damagedBackup || backup is not null)
+                throw new InvalidDataException("Нет пригодной резервной копии хранилища.");
+            State = new([], [], 36, [], []);
+        }
     }
 
     /// <summary>Persists a validated note and preserves its original publication time.</summary>
@@ -187,7 +234,8 @@ internal sealed class NoteStore
     {
         var note = State.Notes.SingleOrDefault(item => item.Id == id);
         if (note?.Reminder != expected || note.Acknowledged is not null || expected > now) return;
-        Commit(State with { Notes = State.Notes.Select(item => item.Id == id ? item with { Acknowledged = now } : item).ToArray() });
+        Commit(State with { Notes = State.Notes.Select(item => item.Id == id ? item with { Acknowledged = now } : item).ToArray() },
+            acknowledging: true);
     }
 
     internal void Resize(double split)
@@ -199,12 +247,32 @@ internal sealed class NoteStore
     /// <summary>Stores an attachment under a generated identifier, independently of the display name.</summary>
     internal Attachment Import(string name, Stream input)
     {
-        if (State.Attachments.Length >= 2_000) throw new InvalidDataException("Достигнут предел числа вложений.");
+        CheckImportCapacity();
+        return RegisterImport(CopyImport(Guid.NewGuid(), name, input));
+    }
+
+    /// <summary>Copies the attachment off the UI thread, then indexes it on the calling UI context.</summary>
+    internal async Task<Attachment> ImportAsync(string name, Stream input)
+    {
+        CheckImportCapacity();
+        var id = Guid.NewGuid();
+        _importsInProgress.Add(id);
+        try { return RegisterImport(await Task.Run(() => CopyImport(id, name, input))); }
+        finally { _importsInProgress.Remove(id); }
+    }
+
+    private void CheckImportCapacity()
+    {
+        if (State.Attachments.Length + _importsInProgress.Count >= 2_000)
+            throw new InvalidDataException("Достигнут предел числа вложений.");
+    }
+
+    private Attachment CopyImport(Guid id, string name, Stream input)
+    {
         var safeName = UnsafeNameCharacters.Replace(Path.GetFileName(name), "").Trim();
         if (safeName.Length == 0) safeName = "Вложение";
         if (safeName.Length > 150) safeName = safeName[..150];
         if (input.CanSeek && input.Length > FileLimit) throw new InvalidDataException("Файл больше 64 МБ.");
-        var id = Guid.NewGuid();
         var path = PathFor(id);
         var created = false;
         try
@@ -225,30 +293,61 @@ internal sealed class NoteStore
             var length = output.ReadAtLeast(signature, signature.Length, false);
             var imageType = DetectImage(signature[..length]);
             output.Flush(true);
-            var attachment = new Attachment(id, safeName, written, imageType);
-            Commit(State with { Attachments = [.. State.Attachments, attachment] });
-            return attachment;
+            return new Attachment(id, safeName, written, imageType);
         }
         catch
         {
-            if (created) File.Delete(path);
+            if (created) TryDelete(path);
             throw;
         }
     }
 
+    private Attachment RegisterImport(Attachment attachment)
+    {
+        try { Commit(State with { Attachments = [.. State.Attachments, attachment] }); }
+        catch
+        {
+            TryDelete(PathFor(attachment.Id));
+            throw;
+        }
+        return attachment;
+    }
+
     internal void CleanupDraftFiles()
     {
-        var referenced = State.Notes.Concat(State.Trash.Select(entry => entry.Note)).SelectMany(note => note.Files).ToHashSet();
-        var keep = State.Attachments.Where(file => referenced.Contains(file.Id)).ToArray();
-        if (keep.Length == State.Attachments.Length) return;
-        var discard = State.Attachments.Where(file => !referenced.Contains(file.Id)).ToArray();
-        Commit(State with { Attachments = keep });
-        foreach (var file in discard)
+        var referenced = ReferencedFiles(State);
+        try
         {
-            try { File.Delete(PathFor(file.Id)); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            if (ReadDraft() is { } draft) referenced.UnionWith(DraftFiles(draft));
         }
+        catch (Exception error) when (error is JsonException or InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            // An unreadable draft may still own attachments. Preserve them for manual recovery.
+            return;
+        }
+        var keep = State.Attachments.Where(file => referenced.Contains(file.Id)).ToArray();
+        var retired = State.PreserveImports ? Enumerable.Empty<Guid>() : State.Attachments.Select(file => file.Id);
+        var pending = (State.PendingCleanup ?? []).Concat(retired)
+            .Where(id => id != Guid.Empty && !referenced.Contains(id)).ToHashSet();
+        if (keep.Length != State.Attachments.Length || State.PreserveImports)
+            Commit(State with { Attachments = keep, PendingCleanup = pending.Count == 0 ? null : pending.ToArray(), PreserveImports = false });
+        if (_backupReferencesUnknown) return;
+        referenced.UnionWith(_backupFiles);
+        referenced.UnionWith(_importsInProgress);
+        foreach (var id in pending.ToArray())
+        {
+            if (referenced.Contains(id)) continue;
+            var path = PathFor(id);
+            try
+            {
+                if (File.Exists(path)) WindowsAttachments.CleanupUnchanged(Path.GetDirectoryName(_statePath)!, id, path);
+                File.Delete(path);
+                pending.Remove(id);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+        if (pending.Count != (State.PendingCleanup?.Length ?? 0))
+            Commit(State with { PendingCleanup = pending.Count == 0 ? null : pending.ToArray() });
     }
 
     internal string PathFor(Guid id) => Path.Combine(_fileDirectory, id.ToString("N") + ".bin");
@@ -262,17 +361,14 @@ internal sealed class NoteStore
         return null;
     }
 
-    private void Commit(NotesState next)
+    private void Commit(NotesState next, bool acknowledging = false)
     {
         var encoded = JsonSerializer.SerializeToUtf8Bytes(next, Json);
-        if (encoded.Length > StateLimit) throw new InvalidDataException("Достигнут предел размера заметок.");
-        var temporary = _statePath + ".tmp";
-        using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            output.Write(encoded);
-            output.Flush(true);
-        }
-        File.Move(temporary, _statePath, overwrite: true);
+        var limit = acknowledging ? RecoveryLimit : Math.Max(StateLimit, _stateBytes);
+        if (encoded.Length > limit) throw new InvalidDataException("Достигнут предел размера заметок.");
+        WriteAtomically(_statePath, encoded);
         State = next;
+        _stateBytes = encoded.Length;
+        WriteBackup(encoded, next);
     }
 }

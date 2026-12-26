@@ -56,8 +56,16 @@ let draggedNote = null;
 let current = null;
 let draftFiles = [];
 let revision = 0;
+let draftChange = 0;
 let dirty = false;
 let busy = false;
+let ready = false;
+let closing = false;
+let closeAttempt = 0;
+let draftTimer;
+let draftFirstChange;
+let draftWrite = Promise.resolve();
+let storedDraft = null;
 let preferredSplit = 36;
 let split = 36;
 let drag = null;
@@ -98,6 +106,85 @@ function listStatus(error = "") {
   root.querySelector(".np-list-feedback").textContent = error instanceof Error ? error.message : error;
 }
 
+function markDirty() {
+  ++draftChange;
+  dirty = true;
+  const now = performance.now();
+  draftFirstChange ??= now;
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => persistDraft().catch(error => {
+    show("Не удалось сохранить черновик. " + error.message);
+  }), Math.max(0, Math.min(400, draftFirstChange + 2_000 - now)));
+}
+
+function draftSnapshot() {
+  return JSON.stringify({
+    noteId: current?.id ?? null,
+    title: fields.title.value,
+    groupId: fields.group.value,
+    body: JSON.stringify(editor.getJSON()),
+    priority: fields.priority.value,
+    day: fields.deadline.value,
+    hour: fields.dueHour.value,
+    minute: fields.dueMinute.value,
+    reminder: fields.reminder.checked,
+    amount: fields.amount.value,
+    unit: fields.unit.value,
+    files: draftFiles
+  });
+}
+
+function writeDraft(snapshot) {
+  const write = draftWrite.then(async () => {
+    if (snapshot === storedDraft) return;
+    await request("writeDraft", snapshot);
+    storedDraft = snapshot;
+  });
+  draftWrite = write.catch(() => {});
+  return write;
+}
+
+function persistDraft() {
+  clearTimeout(draftTimer);
+  draftFirstChange = undefined;
+  return dirty ? writeDraft(draftSnapshot()) : draftWrite;
+}
+
+function discardDraft() {
+  clearTimeout(draftTimer);
+  draftFirstChange = undefined;
+  return writeDraft(null);
+}
+
+window.flushDraftForClose = async () => {
+  if (!ready) return form.inert && !dirty;
+  if (busy || closing) return false;
+  const attempt = ++closeAttempt;
+  closing = true;
+  busy = true;
+  form.inert = true;
+  syncSelection();
+  try {
+    await persistDraft();
+    return attempt === closeAttempt;
+  } catch (error) {
+    if (attempt === closeAttempt) {
+      window.cancelDraftClose();
+      report(error);
+    }
+    return false;
+  }
+};
+
+window.cancelDraftClose = () => {
+  if (!closing) return;
+  ++closeAttempt;
+  form.inert = false;
+  closing = false;
+  busy = false;
+  syncSelection();
+};
+
 const ListBehavior = Extension.create({
   name: "notesListBehavior",
   priority: 1000,
@@ -137,8 +224,8 @@ const editor = new Editor({
   element: root.querySelector(".np-rich"),
   injectCSS: false,
   extensions: [StarterKit.configure({ link: false }), ListBehavior],
-  editorProps: { attributes: { role: "textbox", "aria-label": "Заметка", "aria-multiline": "true" } },
-  onUpdate: () => { dirty = true; },
+  editorProps: { attributes: { role: "textbox", "aria-label": "Заметка", "aria-multiline": "true", spellcheck: "false" } },
+  onUpdate: markDirty,
   onTransaction: ({ editor: value }) => {
     toolbar.forEach(control => control.setAttribute("aria-pressed", String(value.isActive(control.dataset.format))));
     listKind.value = value.isActive("orderedList") ? "ordered" :
@@ -200,8 +287,10 @@ fields.dueMinute.addEventListener("keydown", event => {
 function noteCard(note) {
     const row = document.createElement("div");
     row.className = "np-note-row";
+    row.dataset.noteRow = note.id;
     const card = button("", "np-note");
     card.dataset.noteId = note.id;
+    card.dataset.focusKey = "note:" + note.id;
     card.setAttribute("aria-pressed", String(current?.id === note.id));
     const header = document.createElement("span");
     header.className = "np-note-head";
@@ -245,9 +334,11 @@ function noteCard(note) {
     menu.className = "np-note-menu";
     const trigger = document.createElement("summary");
     trigger.textContent = "⋮";
+    trigger.dataset.focusKey = "menu:" + note.id;
     trigger.setAttribute("aria-label", "Действия: " + note.title);
     const actions = document.createElement("div");
     const copy = button("Копировать задачу", "np-menu-copy");
+    copy.dataset.focusKey = "copy:" + note.id;
     copy.addEventListener("click", async () => {
       menu.open = false;
       if (busy) return;
@@ -261,6 +352,7 @@ function noteCard(note) {
       finally { busy = false; syncSelection(); }
     });
     const remove = button("Удалить заметку", "np-menu-remove");
+    remove.dataset.focusKey = "remove:" + note.id;
     remove.addEventListener("click", () => {
       menu.open = false;
       removeNote(note.id);
@@ -341,20 +433,45 @@ function updateBatchGroups() {
   batchGroup.value = Array.from(batchGroup.options).some(option => option.value === previous) ? previous : "";
 }
 
+function scheduleDeadlineRefresh(overdueIds, now) {
+  clearTimeout(tabDeadlineTimer);
+  let next = Infinity;
+  for (const note of notes) {
+    const deadline = Date.parse(note.deadline);
+    if (deadline > now && deadline < next) next = deadline;
+  }
+  if (!notes.some(note => note.deadline)) return;
+  // The periodic check detects clock corrections and resume from sleep without replacing unchanged cards.
+  function checkDeadline() {
+    const time = Date.now();
+    if (!notes.some(note => overdueIds.has(note.id) !== isOverdue(note, time))) {
+      scheduleDeadlineRefresh(overdueIds, time);
+    } else if (draggedNote) {
+      // Temporarily keep the drag source in the document.
+      tabDeadlineTimer = setTimeout(checkDeadline, 250);
+    } else {
+      renderList();
+    }
+  }
+  tabDeadlineTimer = setTimeout(checkDeadline, Math.max(100, Math.min(60_000, next - now)));
+}
+
 function renderList() {
+  const active = document.activeElement;
+  const focusKey = list.contains(active) ? active.dataset.focusKey : null;
+  const focusedNote = list.contains(active) ? active.closest("[data-note-row]")?.dataset.noteRow : null;
+  const menuNote = list.querySelector(".np-note-menu[open]")?.closest("[data-note-row]")?.dataset.noteRow;
+  const scroll = document.scrollingElement?.scrollTop ?? 0;
+  const listScroll = list.scrollTop;
   list.replaceChildren();
   root.querySelector(".np-note-count").textContent = "⋅ " + notes.length;
   const now = Date.now();
   const overdue = notes.filter(note => isOverdue(note, now));
   const currentNotes = notes.filter(note => !isOverdue(note, now));
   const ordered = orderedNotes(currentNotes, priorityFilter.value);
+  if (menuNote && overdue.some(note => note.id === menuNote)) overdueOpen = true;
   appendOverdueDrawer(overdue);
-  clearTimeout(tabDeadlineTimer);
-  const next = notes.reduce((nearest, note) => {
-    const due = Date.parse(note.deadline);
-    return due > now ? Math.min(nearest, due) : nearest;
-  }, Infinity);
-  tabDeadlineTimer = setTimeout(renderList, Math.max(100, Math.min(60_000, next - now)));
+  scheduleDeadlineRefresh(new Set(overdue.map(note => note.id)), now);
   const byGroup = new Map([[null, []]]);
   for (const note of ordered) {
     const id = note.groupId ?? null;
@@ -389,6 +506,7 @@ function renderList() {
     section.classList.toggle("np-pinned-group", Boolean(group.pinned));
     const members = byGroup.get(group.id) || [];
     const heading = button((group.collapsed ? "▸ " : "▾ ") + group.name + " · " + (totals.get(group.id) || 0), "np-group-toggle");
+    heading.dataset.focusKey = "group:" + group.id;
     heading.setAttribute("aria-expanded", String(!group.collapsed));
     heading.setAttribute("aria-controls", "notes-group-" + group.id);
     heading.addEventListener("click", async () => {
@@ -402,8 +520,10 @@ function renderList() {
       } catch (error) { listStatus(error); heading.disabled = false; }
     });
     const rename = button("Изменить", "np-group-command");
+    rename.dataset.focusKey = "group-rename:" + group.id;
     rename.addEventListener("click", () => editGroup(group));
     const remove = button("×", "np-group-command np-group-remove");
+    remove.dataset.focusKey = "group-delete:" + group.id;
     remove.setAttribute("aria-label", "Удалить группу " + group.name);
     remove.addEventListener("click", () => confirmRemoval("Удалить группу?", "Её заметки останутся в разделе «Без группы».", async () => {
       await request("deleteGroup", group.id);
@@ -414,6 +534,7 @@ function renderList() {
       renderList();
     }));
     const pin = button("", "np-group-pin");
+    pin.dataset.focusKey = "group-pin:" + group.id;
     const icon = document.createElement("span");
     icon.className = "np-system-icon";
     icon.setAttribute("aria-hidden", "true");
@@ -450,6 +571,18 @@ function renderList() {
   }
   updateBatchGroups();
   syncSelection();
+  if (menuNote) {
+    const menu = list.querySelector(`[data-note-row="${CSS.escape(menuNote)}"] .np-note-menu`);
+    if (menu) menu.open = true;
+  }
+  if (focusKey) {
+    const control = list.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`) ??
+      (focusedNote && overdue.some(note => note.id === focusedNote)
+        ? list.querySelector(".np-overdue-drawer > summary") : null);
+    (control ?? priorityFilter).focus({ preventScroll: true });
+  }
+  list.scrollTop = listScroll;
+  if (document.scrollingElement) document.scrollingElement.scrollTop = scroll;
 }
 
 priorityFilter.addEventListener("change", renderList);
@@ -458,6 +591,7 @@ function appendOverdueDrawer(overdue) {
   drawer.className = "np-overdue-drawer";
   drawer.open = overdueOpen;
   const heading = document.createElement("summary");
+  heading.dataset.focusKey = "overdue";
   heading.textContent = "Просроченные ⋅ " + overdue.length;
   const contents = document.createElement("div");
   contents.className = "np-overdue-items";
@@ -513,10 +647,15 @@ batchApply.addEventListener("click", () => {
     void runBatch({ ids, action: "move", groupId: batchGroup.value === "ungrouped" ? null : batchGroup.value });
   else void runBatch({ ids, action: "priority", priority: batchPriority.value });
 });
+function deletionNotice(ids) {
+  const warning = dirty && current && ids.includes(current.id)
+    ? " В корзину попадёт сохранённая версия. Несохранённые изменения и новые вложения будут потеряны. Чтобы сохранить их, нажмите «Отмена» и сохраните карточку." : "";
+  return "В корзине остаются только 5 последних удалённых заметок." + warning;
+}
 batchDelete.addEventListener("click", () => {
   if (batchDelete.disabled) return;
   const ids = [...selectedNotes];
-  confirmRemoval("Переместить выбранные заметки в корзину?", `Выбрано: ${ids.length}. В корзине остаются только 5 последних удалённых заметок.`,
+  confirmRemoval("Переместить выбранные заметки в корзину?", `Выбрано: ${ids.length}. ${deletionNotice(ids)}`,
     () => applyBatch({ ids, action: "delete" }));
 });
 
@@ -526,14 +665,25 @@ async function applyBatch(data) {
   if (data.action === "delete") {
     notes = notes.filter(note => !ids.has(note.id));
     for (const id of ids) selectedNotes.delete(id);
-    if (current && ids.has(current.id)) { select(notes[0] ?? null); return count; }
+    if (current && ids.has(current.id)) {
+      select(notes[0] ?? null);
+      await discardDraft();
+      return count;
+    }
   } else {
     const changes = data.action === "move" ? { groupId: data.groupId } : { priority: data.priority };
     notes = notes.map(note => ids.has(note.id) ? { ...note, ...changes } : note);
     if (current && ids.has(current.id)) {
+      const updatingGroup = data.action === "move";
+      const canUpdateField = updatingGroup
+        ? fields.group.value === (current.groupId ?? "")
+        : fields.priority.value === current.priority;
       current = { ...current, ...changes };
-      if (data.action === "move") fields.group.value = data.groupId ?? "";
-      else { fields.priority.value = data.priority; updateReminder(); }
+      if (canUpdateField) {
+        if (updatingGroup) fields.group.value = data.groupId ?? "";
+        else { fields.priority.value = data.priority; updateReminder(); }
+        if (dirty) markDirty();
+      }
     }
   }
   renderList();
@@ -557,6 +707,11 @@ function renderGroupOptions(selected) {
   fields.group.value = groups.some(group => group.id === selected) ? selected : "";
 }
 
+function updatePublication(note) {
+  root.querySelector(".np-note-delete").hidden = !note;
+  root.querySelector(".np-created").textContent = note?.created ? "Опубликовано " + displayDate(note.created) : "Новая задача";
+}
+
 function select(note) {
   ++revision;
   current = note;
@@ -564,7 +719,6 @@ function select(note) {
   fields.title.value = note?.title || "";
   fields.priority.value = note?.priority || "medium";
   renderGroupOptions(note?.groupId);
-  root.querySelector(".np-note-delete").hidden = !note;
   const [day, localTime] = localInput(note?.deadline);
   fields.deadline.value = day;
   [fields.dueHour.value, fields.dueMinute.value] = localTime ? localTime.split(":") : ["", ""];
@@ -572,7 +726,7 @@ function select(note) {
   fields.unit.value = note?.reminderUnit || "days";
   fields.amount.value = note?.reminderAmount || 1;
   editor.commands.setContent(editorDocument(note?.body), { emitUpdate: false });
-  root.querySelector(".np-created").textContent = note?.created ? "Опубликовано " + displayDate(note.created) : "Новая задача";
+  updatePublication(note);
   dirty = false;
   show();
   updateReminder();
@@ -580,13 +734,39 @@ function select(note) {
   renderList();
 }
 
-function openNote(note) {
-  if (busy) return;
-  if (dirty && !window.confirm("Перейти к другой карточке без сохранения изменений?")) return;
+async function openNote(note) {
+  if (!ready || busy) return;
+  if (dirty) {
+    if (!window.confirm("Отказаться от изменений и открыть другую карточку?")) return;
+    busy = true;
+    form.inert = true;
+    try { await discardDraft(); }
+    catch (error) { report(error); return; }
+    finally { busy = false; form.inert = false; syncSelection(); }
+  }
   select(note);
   if (!note) fields.title.focus();
 }
 
+function restoreDraft(snapshot) {
+  const draft = JSON.parse(snapshot);
+  select(notes.find(note => note.id === draft.noteId) ?? null);
+  fields.title.value = draft.title;
+  renderGroupOptions(draft.groupId);
+  fields.priority.value = labels[draft.priority] ? draft.priority : "medium";
+  fields.deadline.value = draft.day;
+  fields.dueHour.value = draft.hour;
+  fields.dueMinute.value = draft.minute;
+  fields.reminder.checked = draft.reminder === true;
+  fields.amount.value = draft.amount;
+  fields.unit.value = draft.unit;
+  draftFiles = draft.files.filter(id => files.has(id));
+  editor.commands.setContent(editorDocument(draft.body), { emitUpdate: false });
+  dirty = true;
+  updateReminder();
+  renderFiles();
+  show("Черновик восстановлен");
+}
 let editingGroup = null;
 function editGroup(group = null) {
   editingGroup = group;
@@ -631,20 +811,24 @@ confirmDialog.querySelector("form").addEventListener("submit", async event => {
   event.preventDefault();
   if (busy || !removal) return;
   busy = true;
+  form.inert = true;
   const action = removal;
   removal = null;
   confirmDialog.close();
   try { await action(); listStatus(); }
   catch (error) { listStatus(error); }
-  finally { busy = false; syncSelection(); }
+  finally { form.inert = false; busy = false; syncSelection(); }
 });
 function removeNote(id) {
   if (!id) return;
-  confirmRemoval("Переместить заметку в корзину?", "В корзине остаются только 5 последних удалённых заметок.", async () => {
+  confirmRemoval("Переместить заметку в корзину?", deletionNotice([id]), async () => {
     await request("deleteNote", id);
     notes = notes.filter(note => note.id !== id);
     selectedNotes.delete(id);
-    if (current?.id === id) select(notes[0] ?? null);
+    if (current?.id === id) {
+      select(notes[0] ?? null);
+      await discardDraft();
+    }
     else renderList();
   });
 }
@@ -795,7 +979,7 @@ function renderFiles() {
     remove.setAttribute("aria-label", "Убрать " + file.name);
     remove.addEventListener("click", () => {
       draftFiles = draftFiles.filter(value => value !== id);
-      dirty = true;
+      markDirty();
       renderFiles();
     });
     row.append(action, remove);
@@ -814,14 +998,14 @@ function appendFiles(attachments, expectedRevision) {
     files.set(file.id, file);
     if (expectedRevision === revision && draftFiles.length < limits.count) {
       draftFiles.push(file.id);
-      dirty = true;
+      markDirty();
     }
   }
   renderFiles();
 }
 
 async function attachFiles(list) {
-  if (busy) return;
+  if (!ready || busy) return;
   busy = true;
   const snapshot = revision;
   try {
@@ -837,22 +1021,24 @@ async function attachFiles(list) {
     }
     show();
   } catch (error) { report(error); }
-  finally { busy = false; }
+  finally { busy = false; syncSelection(); }
 }
 
 root.querySelector(".np-file").addEventListener("click", async () => {
-  if (busy) return;
+  if (!ready || busy) return;
   busy = true;
   try {
     const picked = await request("pick");
     appendFiles(picked.files, revision);
     show(picked.errors.length ? picked.errors.join("\n") : draftFiles.length === limits.count ? "Достигнут предел числа вложений в задаче." : "");
   } catch (error) { report(error); }
-  finally { busy = false; }
+  finally { busy = false; syncSelection(); }
 });
 root.querySelector(".np-add").addEventListener("click", () => openNote(null));
 viewer.querySelector(".np-view-close").addEventListener("click", () => viewer.close());
 viewer.addEventListener("close", () => {
+  // dialog.close() queues its event. A subsequent open may already own the image.
+  if (viewer.open) return;
   viewZoom = 1;
   viewedFile = null;
   viewStatus.textContent = "";
@@ -893,16 +1079,20 @@ dropZone.addEventListener("paste", event => {
   void attachFiles(list);
 }, true);
 
-form.addEventListener("input", () => { dirty = true; updateReminder(); });
+form.addEventListener("input", () => { markDirty(); updateReminder(); });
 form.addEventListener("submit", async event => {
   event.preventDefault();
-  if (busy) return;
+  if (!ready || busy) return;
   const { deadline, time } = updateReminder();
   if ((fields.deadline.value && !deadline) || (fields.reminder.checked && deadline && !time)) {
     show("Проверьте время дедлайна и интервал напоминания.");
     return;
   }
+  const active = document.activeElement;
+  const savingChange = draftChange;
   busy = true;
+  form.inert = true;
+  show("Сохранение…");
   try {
     const saved = await request("save", {
       id: current?.id ?? null,
@@ -912,17 +1102,36 @@ form.addEventListener("submit", async event => {
       groupId: fields.group.value || null,
       deadline: deadline?.toISOString() ?? null,
       reminder: time?.toISOString() ?? null,
-      files: draftFiles,
+      files: [...draftFiles],
       reminderAmount: Number.isInteger(fields.amount.valueAsNumber) && fields.amount.valueAsNumber >= 1 && fields.amount.valueAsNumber <= 365 ? fields.amount.valueAsNumber : 1,
       reminderUnit: fields.unit.value
     });
     const index = notes.findIndex(note => note.id === saved.id);
     if (index < 0) notes.unshift(saved);
     else notes[index] = saved;
+    if (draftChange !== savingChange) {
+      // Input already in flight (for example during IME composition) can arrive after the form is locked.
+      current = saved;
+      updatePublication(saved);
+      renderList();
+      markDirty();
+      show("Заметка сохранена. Новые изменения остаются в черновике.");
+      return;
+    }
     select(saved);
-    show("Сохранено");
+    try {
+      await discardDraft();
+      show("Сохранено");
+    } catch (error) {
+      show("Заметка сохранена, но не удалось удалить черновик. " + error.message);
+    }
   } catch (error) { report(error); }
-  finally { busy = false; }
+  finally {
+    busy = false;
+    form.inert = false;
+    syncSelection();
+    if (form.contains(active) && document.activeElement === document.body) active.focus({ preventScroll: true });
+  }
 });
 
 function span() {
@@ -977,6 +1186,7 @@ observer.observe(layout);
 
 window.addEventListener("pagehide", () => {
   clearTimeout(tabDeadlineTimer);
+  clearTimeout(draftTimer);
   observer.disconnect();
   viewObserver.disconnect();
   bridge?.removeEventListener("message", accept);
@@ -985,11 +1195,21 @@ window.addEventListener("pagehide", () => {
   editor.destroy();
 }, { once: true });
 
-request("read").then(state => {
+request("read").then(async state => {
   notes = state.notes;
   groups = state.groups;
   state.attachments.forEach(file => files.set(file.id, file));
   preferredSplit = state.split;
   resize(preferredSplit);
-  select(notes[0] ?? null);
+  try {
+    storedDraft = await request("readDraft");
+    if (storedDraft) restoreDraft(storedDraft);
+    else select(notes[0] ?? null);
+  } catch (error) {
+    select(notes[0] ?? null);
+    show("Не удалось восстановить черновик. " + error.message);
+  } finally {
+    ready = true;
+    form.inert = false;
+  }
 }).catch(report);

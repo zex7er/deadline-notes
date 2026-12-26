@@ -6,7 +6,7 @@ namespace DeadlineNotes;
 
 internal static class UiTests
 {
-    internal static int Run()
+    internal static int Run(bool stress = false, bool soak = false)
     {
         var directory = Path.Combine(Path.GetTempPath(), "deadline-notes-ui-" + Guid.NewGuid().ToString("N"));
         var result = 1;
@@ -17,13 +17,16 @@ internal static class UiTests
             try
             {
                 var store = new NoteStore(directory);
+                var cycles = stress ? 100 : 14;
                 var references = new List<WeakReference>();
                 long baseline = 0;
                 var samples = new List<long>();
-                for (var index = 0; index < 14; index++)
+                for (var index = 0; index < cycles; index++)
                 {
-                    references.Add(await Cycle(store, directory, index == 0));
-                    if (index is 3 or 8 or 13)
+                    references.Add(await Cycle(store, directory, index == 0, index == 1, index == 2, stress && index == 0));
+                    if (index == 1) { store.CleanupDraftFiles(); store = new NoteStore(directory); }
+                    if (index == 2 && store.ReadDraft() != null) throw new InvalidOperationException("Stale draft after save.");
+                    if (index is 3 or 8 or 13 || index == cycles - 1)
                     {
                         GC.Collect();
                         GC.WaitForPendingFinalizers();
@@ -37,9 +40,10 @@ internal static class UiTests
                 TestReminderWindow(store.State.Notes[0]);
                 await TestGroupedReminders(store.State.Notes[0]);
                 var retained = references.Count(reference => reference.IsAlive);
-                Console.WriteLine($"UI: 14 WebView2 cycles; retained editor windows: {retained}; managed bytes: {string.Join(", ", samples)}");
+                Console.WriteLine($"UI: {cycles} WebView2 cycles; retained editor windows: {retained}; managed bytes: {string.Join(", ", samples)}");
                 if (retained > 2 || samples[^1] - baseline > 2_000_000)
                     throw new InvalidOperationException("Managed retention exceeded the smoke-test threshold.");
+                if (stress) await RunLoad(store, directory, soak);
                 result = 0;
             }
             catch (Exception error) { Console.Error.WriteLine(error); }
@@ -56,11 +60,11 @@ internal static class UiTests
         return result;
     }
 
-    private static async Task<WeakReference> Cycle(NoteStore store, string directory, bool write)
+    private static async Task<WeakReference> Cycle(NoteStore store, string directory, bool write, bool draft, bool restore, bool stress)
     {
         var imagePath = Path.Combine(directory, "test-image.png");
         var documentPath = Path.Combine(directory, "test-document.txt");
-        var exportPath = Path.Combine(directory, "exported-image.png");
+        var exportPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".png");
         string? handedToWindows = null;
         Size? copiedImage = null;
         if (write)
@@ -82,6 +86,7 @@ internal static class UiTests
         var browser = await editor.Ready.WaitAsync(TimeSpan.FromSeconds(25));
         if (await browser.ExecuteScriptAsync("Boolean(document.querySelector('.tiptap[contenteditable]'))") != "true")
             throw new InvalidOperationException("Tiptap did not initialize.");
+        await WaitForUi(browser, "!document.querySelector('.np-editor').inert", "draft initialization");
         if (write)
         {
             // The test editor is invisible. Keep browser confirmation dialogs from blocking automated input.
@@ -111,8 +116,15 @@ internal static class UiTests
             if (zoomOnlyImage != "true") throw new InvalidOperationException("Ctrl+wheel failed to zoom only the picture.");
             await browser.ExecuteScriptAsync("document.querySelector('.np-view-export').click()");
             await WaitForUi(browser, "document.querySelector('.np-view-status').textContent === 'Файл сохранён'", "picture export");
-            if (!File.ReadAllBytes(imagePath).SequenceEqual(File.ReadAllBytes(exportPath)))
-                throw new InvalidOperationException("Export changed original picture bytes.");
+            try
+            {
+                if (!File.ReadAllBytes(imagePath).SequenceEqual(File.ReadAllBytes(exportPath)))
+                    throw new InvalidOperationException("Export changed original picture bytes.");
+                if (new DriveInfo(Path.GetPathRoot(exportPath)!).DriveFormat == "NTFS" &&
+                    !File.ReadAllText(exportPath + ":Zone.Identifier").Contains("ZoneId=3"))
+                    throw new InvalidOperationException("Missing origin metadata.");
+            }
+            finally { File.Delete(exportPath); }
             await browser.ExecuteScriptAsync("document.querySelector('.np-view-copy').click()");
             await WaitForUi(browser, "document.querySelector('.np-view-status').textContent === 'Изображение скопировано'", "copy image as bitmap");
             if (copiedImage != new Size(160, 90)) throw new InvalidOperationException("Unexpected clipboard bitmap.");
@@ -242,7 +254,59 @@ internal static class UiTests
             await CheckNotesOrganization(browser);
             Console.WriteLine("UI regressions: fixed thumbnails, isolated image zoom, split time, menu deletion and existing editor features passed.");
         }
+        if (draft)
+        {
+            await browser.ExecuteScriptAsync("""
+                (() => {
+                    const title = document.querySelector('.np-editor').elements.title;
+                    title.value = 'Во время записи';
+                    title.dispatchEvent(new Event('input',{bubbles:true}));
+                    title.form.requestSubmit();
+                    title.value = 'Черновик после записи';
+                    title.dispatchEvent(new Event('input',{bubbles:true}));
+                })();
+                """);
+            await WaitForUi(browser, "!document.querySelector('.np-editor').inert && document.querySelector('.np-editor').elements.title.value === 'Черновик после записи'", "late edit preserved");
+            await Task.Delay(750);
+            if (store.ReadDraft() == null) throw new InvalidOperationException("Draft not persisted.");
+            await browser.ExecuteScriptAsync("""
+                (() => {
+                    const title = document.querySelector('.np-editor').elements.title;
+                    title.value = 'Последняя правка';
+                    title.dispatchEvent(new Event('input',{bubbles:true}));
+                    const area = document.querySelector('.tiptap');
+                    area.focus();
+                    document.execCommand('insertText', false, 'Срочный текст');
+                })();
+                """);
+        }
+        if (restore)
+        {
+            await WaitForUi(browser, "document.querySelector('.np-editor').elements.title.value === 'Последняя правка' && document.querySelector('.tiptap').textContent.includes('Срочный текст') && document.querySelector('.np-thumb img')?.naturalWidth > 0", "restored draft fields and image");
+            await browser.ExecuteScriptAsync("""
+                (() => {
+                    const title = document.querySelector('.np-editor').elements.title;
+                    title.value = 'Проверка редактора';
+                    title.dispatchEvent(new Event('input',{bubbles:true}));
+                    title.form.requestSubmit();
+                })();
+                """);
+            await WaitForUi(browser, "document.querySelector('.np-feedback').textContent === 'Сохранено'", "saving recovered draft");
+            Console.WriteLine("Draft: edit during save, autosave, immediate close, reopen and attachment passed.");
+        }
+        if (stress)
+        {
+            for (int i = 0; i < 200; i++)
+            {
+                await browser.ExecuteScriptAsync("document.querySelector('.np-thumb').click()");
+                await WaitForUi(browser, "document.querySelector('.np-viewer img').naturalWidth > 0", "image stress");
+                await browser.ExecuteScriptAsync("document.querySelector('.np-view-close').click()");
+            }
+            Console.WriteLine("200 picture cycles passed.");
+        }
         editor.Close();
+        for (int wait = 0; wait < 200 && !editor.IsDisposed; wait++) await Task.Delay(30);
+        if (!editor.IsDisposed) throw new InvalidOperationException("Editor did not finish draft flush.");
         await Task.Delay(120);
         return new WeakReference(editor);
     }
@@ -552,6 +616,63 @@ internal static class UiTests
         window.Complete();
         Console.WriteLine("Grouped reminders: 5+5, priority and due-date order, independent scrolling drawers, and acknowledgement passed.");
     }
+
+    // All long-running measurements use only the synthetic profile, never the active user directory.
+    private static async Task RunLoad(NoteStore store, string directory, bool soak)
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var reminders = new ReminderWindow(_ => {}) { ShowInTaskbar = false, Opacity = 0 };
+        var rows = ReminderRow.For(Enumerable.Range(0, 100).Select(i => store.State.Notes[0] with
+        {
+            Id = Guid.NewGuid(), Title = $"Тест {i}", Deadline = now.AddMinutes(i - 50), Reminder = now.AddHours(-2)
+        }).ToArray(), [], now);
+        var elapsed = Stopwatch.StartNew();
+        reminders.ShowNotes(rows);
+        reminders.Show();
+        foreach (var name in new[] { "upcomingToggle", "overdueToggle" })
+            ((Button)reminders.Controls.Find(name, true).Single()).PerformClick();
+        await Task.Delay(500);
+        if (reminders.Controls.Find("reminderRow", true).Length != 100) throw new InvalidOperationException("Lost reminder rows.");
+        Console.WriteLine($"100 reminders expanded in {elapsed.ElapsedMilliseconds}ms including 500ms animation wait; DPI {reminders.DeviceDpi}.");
+        reminders.Complete();
+        using var editor = new EditorWindow(store, directory, () => {}) { ShowInTaskbar = false, Opacity = 0 };
+        editor.Show();
+        var browser = await editor.Ready.WaitAsync(TimeSpan.FromSeconds(25));
+        await WaitForUi(browser, "document.querySelector('.np-thumb img')?.naturalWidth > 0", "load monitor");
+        Console.WriteLine($"Runtime {browser.Environment.BrowserVersionString}");
+        var duration = soak ? TimeSpan.FromHours(24) : TimeSpan.FromSeconds(12);
+        var clock = Stopwatch.StartNew();
+        while (clock.Elapsed < duration)
+        {
+            var processes = browser.Environment.GetProcessInfos().Select(info => (int)info.ProcessId).Append(Environment.ProcessId).Distinct().ToArray();
+            long memory = 0, cpu = 0;
+            int handles = 0, gdi = 0;
+            foreach (var id in processes)
+            {
+                try
+                {
+                    using var process = Process.GetProcessById(id);
+                    memory += process.WorkingSet64;
+                    cpu += (long)process.TotalProcessorTime.TotalMilliseconds;
+                    handles += process.HandleCount;
+                    gdi += GetGuiResources(process.Handle, 0);
+                }
+                catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) {}
+            }
+            var disk = Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Sum(path =>
+            {
+                try { return new FileInfo(path).Length; } catch (IOException) { return 0L; }
+            });
+            Console.WriteLine($"t={clock.Elapsed.TotalSeconds:F0}s processes={processes.Length} ws={memory} handles={handles} gdi={gdi} cpu_ms={cpu} disk={disk}");
+            await Task.Delay(soak ? 60000 : 3000);
+        }
+        editor.Close();
+        for (int wait = 0; wait < 200 && !editor.IsDisposed; wait++) await Task.Delay(30);
+        if (!editor.IsDisposed) throw new InvalidOperationException("Monitor editor close failed.");
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int GetGuiResources(IntPtr process, int flag);
 
     private static async Task WaitForUi(CoreWebView2 browser, string predicate, string subject)
     {

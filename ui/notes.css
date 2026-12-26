@@ -210,10 +210,10 @@ html{scrollbar-color:#707070 #252525;scrollbar-width:thin}
 #notes-preview .np-group-pin:hover{color:var(--ink)}
 #notes-preview .np-group-pin[aria-pressed=true]{color:#b9dfc5}
 #notes-preview .np-overdue-drawer{border:1px solid var(--line);border-radius:8px;background:var(--surface)}
-#notes-preview .np-overdue-drawer summary{list-style:none;padding:7px 9px;color:#f3b4c0;font-size:13px;font-weight:650;cursor:pointer}
-#notes-preview .np-overdue-drawer summary::-webkit-details-marker{display:none}
-#notes-preview .np-overdue-drawer summary::before{content:"▸";margin-inline-end:7px}
-#notes-preview .np-overdue-drawer[open] summary::before{content:"▾"}
+#notes-preview .np-overdue-drawer>summary{list-style:none;padding:7px 9px;color:#f3b4c0;font-size:13px;font-weight:650;cursor:pointer}
+#notes-preview .np-overdue-drawer>summary::-webkit-details-marker{display:none}
+#notes-preview .np-overdue-drawer>summary::before{content:"▸";margin-inline-end:7px}
+#notes-preview .np-overdue-drawer[open]>summary::before{content:"▾"}
 #notes-preview .np-overdue-items{display:grid;gap:6px;padding:0 6px 6px}
 #notes-preview .np-note-menu>div{display:grid;gap:3px}
 #notes-preview .np-menu-copy{text-align:left;background:transparent;padding:5px 8px}

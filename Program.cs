@@ -7,6 +7,8 @@ internal static class Program
     {
         if (args is ["--self-test"])
             Environment.ExitCode = StoreTests.Run();
+        else if (args is ["--stress-test"] or ["--soak-test"])
+            Environment.ExitCode = UiTests.Run(stress: true, soak: args[0] == "--soak-test");
         else if (args is ["--ui-self-test"])
             Environment.ExitCode = UiTests.Run();
         else
