@@ -5,11 +5,15 @@ namespace DeadlineNotes;
 
 internal sealed record Note(Guid Id, string Title, string Body, string Priority,
     DateTimeOffset Created, DateTimeOffset? Deadline, DateTimeOffset? Reminder, DateTimeOffset? Acknowledged, Guid[] Files,
-    int ReminderAmount, string ReminderUnit);
+    int ReminderAmount, string ReminderUnit, Guid? GroupId = null);
 internal sealed record Attachment(Guid Id, string Name, long Size, string? ImageType);
-internal sealed record NotesState(Note[] Notes, Attachment[] Attachments, double Split);
+internal sealed record NoteGroup(Guid Id, string Name, bool Collapsed);
+internal sealed record NotesState(Note[] Notes, Attachment[] Attachments, double Split, NoteGroup[] Groups);
 internal sealed record NoteInput(Guid? Id, string Title, string Body, string Priority,
-    DateTimeOffset? Deadline, DateTimeOffset? Reminder, Guid[] Files, int ReminderAmount, string ReminderUnit);
+    DateTimeOffset? Deadline, DateTimeOffset? Reminder, Guid[] Files, int ReminderAmount, string ReminderUnit,
+    Guid? GroupId = null);
+internal sealed record GroupInput(Guid? Id, string Name);
+internal sealed record GroupCollapse(Guid Id, bool Collapsed);
 
 internal sealed class NoteStore
 {
@@ -32,10 +36,12 @@ internal sealed class NoteStore
         {
             if (new FileInfo(_statePath).Length > StateLimit) throw new InvalidDataException();
             using var input = File.OpenRead(_statePath);
-            State = JsonSerializer.Deserialize<NotesState>(input, Json) ?? throw new InvalidDataException();
-            if (State.Notes is null || State.Attachments is null) throw new InvalidDataException();
+            var stored = JsonSerializer.Deserialize<NotesState>(input, Json) ?? throw new InvalidDataException();
+            if (stored.Notes is null || stored.Attachments is null) throw new InvalidDataException();
+            // Version 0.1 did not store groups.
+            State = stored with { Groups = stored.Groups ?? [] };
         }
-        else State = new([], [], 36);
+        else State = new([], [], 36, []);
     }
 
     /// <summary>Persists a validated note and preserves its original publication time.</summary>
@@ -50,16 +56,59 @@ internal sealed class NoteStore
             throw new InvalidDataException("Проверьте заголовок, сроки и вложения.");
         var known = State.Attachments.Select(file => file.Id).ToHashSet();
         if (input.Files.Any(id => !known.Contains(id))) throw new InvalidDataException("Вложение отсутствует.");
+        if (input.GroupId is { } groupId && !State.Groups.Any(group => group.Id == groupId))
+            throw new InvalidDataException("Группа больше не существует.");
         var previous = State.Notes.SingleOrDefault(note => note.Id == input.Id);
         if (input.Id is not null && previous is null) throw new InvalidDataException("Заметка отсутствует.");
         if (previous is null && State.Notes.Length >= 4_000) throw new InvalidDataException("Достигнут предел числа заметок.");
         var sameReminder = previous?.Reminder == input.Reminder && previous?.Deadline == input.Deadline;
         var result = new Note(previous?.Id ?? Guid.NewGuid(), input.Title.Trim(), input.Body, input.Priority,
             previous?.Created ?? now, input.Deadline?.ToUniversalTime(), input.Reminder?.ToUniversalTime(),
-            sameReminder ? previous?.Acknowledged : null, input.Files, input.ReminderAmount, input.ReminderUnit);
+            sameReminder ? previous?.Acknowledged : null, input.Files, input.ReminderAmount, input.ReminderUnit, input.GroupId);
         var notes = previous is null ? [result, .. State.Notes] : State.Notes.Select(note => note.Id == result.Id ? result : note).ToArray();
         Commit(State with { Notes = notes });
         return result;
+    }
+
+    internal bool DeleteNote(Guid id)
+    {
+        var notes = State.Notes.Where(note => note.Id != id).ToArray();
+        if (notes.Length == State.Notes.Length) return false;
+        Commit(State with { Notes = notes });
+        return true;
+    }
+
+    internal NoteGroup SaveGroup(GroupInput input)
+    {
+        var name = input.Name?.Trim();
+        if (name is null || name.Length is < 1 or > 60)
+            throw new InvalidDataException("Название группы должно содержать от 1 до 60 символов.");
+        if (State.Groups.Any(group => group.Id != input.Id && group.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("Группа с таким названием уже есть.");
+        var old = State.Groups.SingleOrDefault(group => group.Id == input.Id);
+        if (input.Id is not null && old is null) throw new InvalidDataException("Группа больше не существует.");
+        if (old is null && State.Groups.Length >= 200) throw new InvalidDataException("Можно создать до 200 групп.");
+        var updated = old is null ? new NoteGroup(Guid.NewGuid(), name, false) : old with { Name = name };
+        var groups = old is null ? [.. State.Groups, updated] : State.Groups.Select(group => group.Id == updated.Id ? updated : group).ToArray();
+        Commit(State with { Groups = groups });
+        return updated;
+    }
+
+    internal bool DeleteGroup(Guid id)
+    {
+        var groups = State.Groups.Where(group => group.Id != id).ToArray();
+        if (groups.Length == State.Groups.Length) return false;
+        // Deleting an organizational group never deletes its notes.
+        var notes = State.Notes.Select(note => note.GroupId == id ? note with { GroupId = null } : note).ToArray();
+        Commit(State with { Groups = groups, Notes = notes });
+        return true;
+    }
+
+    internal bool CollapseGroup(GroupCollapse input)
+    {
+        if (!State.Groups.Any(group => group.Id == input.Id)) throw new InvalidDataException("Группа больше не существует.");
+        Commit(State with { Groups = State.Groups.Select(group => group.Id == input.Id ? group with { Collapsed = input.Collapsed } : group).ToArray() });
+        return input.Collapsed;
     }
 
     /// <summary>Finds every due, unacknowledged reminder, including reminders with identical times.</summary>

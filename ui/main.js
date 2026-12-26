@@ -1,4 +1,4 @@
-import { Editor } from "@tiptap/core";
+import { Editor, Extension } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { deadlineFor, editorDocument, localInput, reminderFor, summary } from "./model.js";
 
@@ -9,6 +9,14 @@ const feedback = root.querySelector(".np-feedback");
 const layout = root.querySelector(".np-layout");
 const divider = root.querySelector(".np-divider");
 const viewer = root.querySelector(".np-viewer");
+const viewStage = viewer.querySelector(".np-view-stage");
+const viewImage = viewer.querySelector("img");
+const viewStatus = viewer.querySelector(".np-view-status");
+let viewZoom = 1;
+let viewedFile = null;
+const groupEditor = root.querySelector(".np-group-editor");
+const confirmDialog = root.querySelector(".np-confirm");
+const listKind = root.querySelector(".np-list-kind select");
 const bridge = window.chrome?.webview;
 const limits = { file: 12 * 1024 * 1024, count: 32 };
 const requests = new Map();
@@ -16,7 +24,7 @@ const files = new Map();
 const labels = { low: "Низкий", medium: "Средний", high: "Высокий" };
 const dateFormat = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
 const displayDate = value => dateFormat.format(new Date(value)).replace(" в ", ", ");
-const picturePath = id => "/picture/" + id.replaceAll("-", "");
+const picturePath = (id, thumbnail = false) => (thumbnail ? "/thumbnail/" : "/picture/") + id.replaceAll("-", "");
 const button = (text, className = "") => {
   const control = document.createElement("button");
   control.type = "button";
@@ -27,6 +35,7 @@ const button = (text, className = "") => {
 
 let ticket = 0;
 let notes = [];
+let groups = [];
 let current = null;
 let draftFiles = [];
 let revision = 0;
@@ -68,27 +77,74 @@ bridge?.addEventListener("message", accept);
 
 function show(message = "") { feedback.textContent = message; }
 function report(error) { show(error instanceof Error ? error.message : "Операция не выполнена."); }
+function listStatus(error = "") {
+  root.querySelector(".np-list-feedback").textContent = error instanceof Error ? error.message : error;
+}
+
+const ListBehavior = Extension.create({
+  name: "notesListBehavior",
+  priority: 1000,
+  addGlobalAttributes() {
+    return [{
+      types: ["bulletList"],
+      attributes: {
+        marker: {
+          default: null,
+          parseHTML: element => element.dataset.marker === "dash" ? "dash" : null,
+          renderHTML: attributes => attributes.marker === "dash" ? { "data-marker": "dash" } : {}
+        }
+      }
+    }];
+  },
+  addKeyboardShortcuts() {
+    return {
+      "Shift-Enter": () => {
+        if (!this.editor.isActive("listItem")) return false;
+        this.editor.commands.splitListItem("listItem");
+        return true;
+      },
+      Enter: () => {
+        const editor = this.editor;
+        if (!editor.isActive("listItem")) return false;
+        if (editor.state.selection.$from.parent.content.size === 0)
+          return editor.commands.liftListItem("listItem");
+        return editor.chain().splitListItem("listItem").liftListItem("listItem").run();
+      }
+    };
+  }
+});
 
 const toolbar = Array.from(root.querySelectorAll(".np-tools button"));
-const commands = { bold: "toggleBold", italic: "toggleItalic", bulletList: "toggleBulletList" };
+const commands = { bold: "toggleBold", italic: "toggleItalic" };
 const editor = new Editor({
   element: root.querySelector(".np-rich"),
   injectCSS: false,
-  extensions: [StarterKit.configure({ link: false })],
+  extensions: [StarterKit.configure({ link: false }), ListBehavior],
   editorProps: { attributes: { role: "textbox", "aria-label": "Заметка", "aria-multiline": "true" } },
   onUpdate: () => { dirty = true; },
   onTransaction: ({ editor: value }) => {
     toolbar.forEach(control => control.setAttribute("aria-pressed", String(value.isActive(control.dataset.format))));
+    listKind.value = value.isActive("orderedList") ? "ordered" :
+      value.isActive("bulletList") ? (value.getAttributes("bulletList").marker === "dash" ? "dash" : "bullet") : "";
   }
 });
 toolbar.forEach(control => control.addEventListener("click", () => {
   editor.chain().focus()[commands[control.dataset.format]]().run();
 }));
+listKind.addEventListener("change", () => {
+  const choice = listKind.value;
+  const action = editor.chain().focus();
+  if (choice === "ordered" && !editor.isActive("orderedList")) action.toggleOrderedList().run();
+  else if (choice === "bullet" || choice === "dash") {
+    if (!editor.isActive("bulletList")) action.toggleBulletList();
+    action.updateAttributes("bulletList", { marker: choice === "dash" ? "dash" : null }).run();
+  }
+});
 
 function updateReminder() {
   fields.priority.dataset.priority = fields.priority.value;
-  fields.dueTime.required = Boolean(fields.deadline.value);
-  const deadline = deadlineFor(fields.deadline.value, fields.dueTime.value);
+  fields.dueHour.required = fields.dueMinute.required = Boolean(fields.deadline.value);
+  const deadline = deadlineFor(fields.deadline.value, fields.dueHour.value + ":" + fields.dueMinute.value);
   fields.reminder.disabled = !deadline;
   const enabled = Boolean(deadline && fields.reminder.checked);
   fields.amount.disabled = fields.unit.disabled = !enabled;
@@ -98,10 +154,35 @@ function updateReminder() {
   return { deadline, time };
 }
 
-function renderList() {
-  const list = root.querySelector(".np-items");
-  list.replaceChildren();
-  for (const note of notes) {
+function bindTimeInput(field, next = null) {
+  field.addEventListener("input", () => {
+    const digits = field.value.replace(/\D/g, "").slice(0, 2);
+    if (digits !== field.value) field.value = digits;
+    if (next && digits.length === 2 && field.validity.valid) {
+      next.focus();
+      next.select();
+    }
+  });
+  field.addEventListener("paste", event => {
+    const value = event.clipboardData?.getData("text").trim() || "";
+    if (next && /^(?:[01][0-9]|2[0-3]):?[0-5][0-9]$/.test(value)) {
+      event.preventDefault();
+      const digits = value.replace(":", "");
+      field.value = digits.slice(0, 2);
+      next.value = digits.slice(2);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+}
+bindTimeInput(fields.dueHour, fields.dueMinute);
+bindTimeInput(fields.dueMinute);
+fields.dueMinute.addEventListener("keydown", event => {
+  if (event.key === "Backspace" && fields.dueMinute.value === "") fields.dueHour.focus();
+});
+
+function noteCard(note) {
+    const row = document.createElement("div");
+    row.className = "np-note-row";
     const card = button("", "np-note");
     card.setAttribute("aria-pressed", String(current?.id === note.id));
     const header = document.createElement("span");
@@ -120,8 +201,93 @@ function renderList() {
     due.textContent = note.deadline ? "Дедлайн · " + displayDate(note.deadline) : "Без дедлайна";
     card.append(header, snippet, due);
     card.addEventListener("click", () => openNote(note));
-    list.append(card);
+    const menu = document.createElement("details");
+    menu.className = "np-note-menu";
+    const trigger = document.createElement("summary");
+    trigger.textContent = "⋮";
+    trigger.setAttribute("aria-label", "Действия: " + note.title);
+    const actions = document.createElement("div");
+    const remove = button("Удалить заметку", "np-menu-remove");
+    remove.addEventListener("click", () => {
+      menu.open = false;
+      removeNote(note.id);
+    });
+    menu.addEventListener("toggle", () => {
+      if (menu.open) root.querySelectorAll(".np-note-menu[open]").forEach(other => { if (other !== menu) other.open = false; });
+    });
+    menu.addEventListener("keydown", event => {
+      if (event.key === "Escape" && menu.open) {
+        event.stopPropagation();
+        menu.open = false;
+        trigger.focus();
+      }
+    });
+    actions.append(remove);
+    menu.append(trigger, actions);
+    row.append(card, menu);
+    return row;
+}
+root.addEventListener("click", event => {
+  if (!event.target.closest(".np-note-menu")) root.querySelectorAll(".np-note-menu[open]").forEach(menu => { menu.open = false; });
+});
+
+function renderList() {
+  const list = root.querySelector(".np-items");
+  list.replaceChildren();
+  const ungrouped = notes.filter(note => !note.groupId);
+  if (groups.length && ungrouped.length) {
+    const heading = document.createElement("h3");
+    heading.className = "np-ungrouped";
+    heading.textContent = "Без группы";
+    list.append(heading);
   }
+  list.append(...ungrouped.map(noteCard));
+  for (const group of groups) {
+    const section = document.createElement("section");
+    section.className = "np-group";
+    const header = document.createElement("div");
+    header.className = "np-group-bar";
+    const members = notes.filter(note => note.groupId === group.id);
+    const heading = button((group.collapsed ? "▸ " : "▾ ") + group.name + " · " + members.length, "np-group-toggle");
+    heading.setAttribute("aria-expanded", String(!group.collapsed));
+    heading.setAttribute("aria-controls", "notes-group-" + group.id);
+    heading.addEventListener("click", async () => {
+      if (heading.disabled) return;
+      heading.disabled = true;
+      try {
+        group.collapsed = await request("collapseGroup", { id: group.id, collapsed: !group.collapsed });
+        renderList();
+        const content = document.getElementById("notes-group-" + group.id);
+        content?.parentElement?.querySelector(".np-group-toggle")?.focus({ preventScroll: true });
+      } catch (error) { listStatus(error); heading.disabled = false; }
+    });
+    const rename = button("Изменить", "np-group-command");
+    rename.addEventListener("click", () => editGroup(group));
+    const remove = button("×", "np-group-command np-group-remove");
+    remove.setAttribute("aria-label", "Удалить группу " + group.name);
+    remove.addEventListener("click", () => confirmRemoval("Удалить группу?", "Её заметки останутся в разделе «Без группы».", async () => {
+      await request("deleteGroup", group.id);
+      groups = groups.filter(item => item.id !== group.id);
+      notes = notes.map(note => note.groupId === group.id ? { ...note, groupId: null } : note);
+      if (current?.groupId === group.id) current = { ...current, groupId: null };
+      renderGroupOptions(fields.group.value);
+      renderList();
+    }));
+    header.append(heading, rename, remove);
+    const content = document.createElement("div");
+    content.id = "notes-group-" + group.id;
+    content.className = "np-group-items";
+    content.hidden = group.collapsed;
+    if (!group.collapsed) content.append(...members.map(noteCard));
+    section.append(header, content);
+    list.append(section);
+  }
+}
+
+function renderGroupOptions(selected) {
+  fields.group.replaceChildren(new Option("Без группы", ""));
+  for (const group of groups) fields.group.add(new Option(group.name, group.id));
+  fields.group.value = groups.some(group => group.id === selected) ? selected : "";
 }
 
 function select(note) {
@@ -130,7 +296,11 @@ function select(note) {
   draftFiles = [...(note?.files || [])];
   fields.title.value = note?.title || "";
   fields.priority.value = note?.priority || "medium";
-  [fields.deadline.value, fields.dueTime.value] = localInput(note?.deadline);
+  renderGroupOptions(note?.groupId);
+  root.querySelector(".np-note-delete").hidden = !note;
+  const [day, localTime] = localInput(note?.deadline);
+  fields.deadline.value = day;
+  [fields.dueHour.value, fields.dueMinute.value] = localTime ? localTime.split(":") : ["", ""];
   fields.reminder.checked = Boolean(note?.reminder);
   fields.unit.value = note?.reminderUnit || "days";
   fields.amount.value = note?.reminderAmount || 1;
@@ -150,6 +320,138 @@ function openNote(note) {
   if (!note) fields.title.focus();
 }
 
+let editingGroup = null;
+function editGroup(group = null) {
+  editingGroup = group;
+  groupEditor.querySelector("h2").textContent = group ? "Изменить группу" : "Новая группа";
+  groupEditor.querySelector("input").value = group?.name || "";
+  groupEditor.querySelector(".np-group-error").textContent = "";
+  groupEditor.showModal();
+  groupEditor.querySelector("input").select();
+}
+
+root.querySelector(".np-group-add").addEventListener("click", () => editGroup());
+groupEditor.querySelector(".np-group-cancel").addEventListener("click", () => groupEditor.close());
+groupEditor.querySelector("form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const submit = groupEditor.querySelector('[type="submit"]');
+  if (submit.disabled) return;
+  submit.disabled = true;
+  try {
+    const saved = await request("saveGroup", { id: editingGroup?.id ?? null, name: groupEditor.querySelector("input").value });
+    const index = groups.findIndex(group => group.id === saved.id);
+    if (index < 0) groups.push(saved);
+    else groups[index] = saved;
+    renderGroupOptions(fields.group.value);
+    renderList();
+    groupEditor.close();
+  } catch (error) { groupEditor.querySelector(".np-group-error").textContent = error.message; }
+  finally { submit.disabled = false; }
+});
+
+let removal = null;
+function confirmRemoval(title, explanation, operation) {
+  if (busy) return;
+  removal = operation;
+  confirmDialog.querySelector("h2").textContent = title;
+  confirmDialog.querySelector("p").textContent = explanation;
+  confirmDialog.showModal();
+  confirmDialog.querySelector(".np-confirm-cancel").focus();
+}
+
+confirmDialog.querySelector(".np-confirm-cancel").addEventListener("click", () => confirmDialog.close());
+confirmDialog.querySelector("form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (busy || !removal) return;
+  busy = true;
+  const action = removal;
+  confirmDialog.close();
+  try { await action(); listStatus(); }
+  catch (error) { listStatus(error); }
+  finally { busy = false; }
+});
+function removeNote(id) {
+  if (!id) return;
+  confirmRemoval("Удалить заметку?", "Заметка будет удалена вместе с её напоминанием.", async () => {
+    if (!await request("deleteNote", id)) return;
+    notes = notes.filter(note => note.id !== id);
+    if (current?.id === id) select(notes[0] ?? null);
+    else renderList();
+  });
+}
+root.querySelector(".np-note-delete").addEventListener("click", () => removeNote(current?.id));
+
+function resizeImage(next, x, y) {
+  if (!viewImage.naturalWidth || !viewStage.clientWidth) return;
+  const old = viewImage.getBoundingClientRect();
+  const stage = viewStage.getBoundingClientRect();
+  const pointerX = x ?? stage.left + stage.width / 2;
+  const pointerY = y ?? stage.top + stage.height / 2;
+  const anchor = (coordinate, start, span) => span ? Math.max(0, Math.min(1, (coordinate - start) / span)) : 0.5;
+  const anchorX = anchor(pointerX, old.left, old.width);
+  const anchorY = anchor(pointerY, old.top, old.height);
+  const fit = Math.min(viewStage.clientWidth / viewImage.naturalWidth,
+    viewStage.clientHeight / viewImage.naturalHeight, 1);
+  viewZoom = Math.max(1, Math.min(5, next));
+  viewImage.style.width = Math.round(viewImage.naturalWidth * fit * viewZoom) + "px";
+  viewImage.style.height = Math.round(viewImage.naturalHeight * fit * viewZoom) + "px";
+  const changed = viewImage.getBoundingClientRect();
+  viewStage.scrollLeft += changed.left + changed.width * anchorX - pointerX;
+  viewStage.scrollTop += changed.top + changed.height * anchorY - pointerY;
+  viewer.querySelector('[data-zoom="fit"]').textContent = Math.round(viewZoom * 100) + "%";
+}
+
+viewImage.addEventListener("load", () => resizeImage(1));
+viewer.addEventListener("wheel", event => {
+  if (!event.ctrlKey) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const amount = Math.sign(event.deltaY);
+  if (amount) resizeImage(viewZoom * (amount > 0 ? 1 / 1.15 : 1.15), event.clientX, event.clientY);
+}, { passive: false });
+viewer.querySelectorAll("[data-zoom]").forEach(control => control.addEventListener("click", () => {
+  const direction = control.dataset.zoom;
+  resizeImage(direction === "fit" ? 1 : viewZoom * (direction === "in" ? 1.25 : 0.8));
+}));
+function viewAction(selector, action) {
+  const control = viewer.querySelector(selector);
+  control.addEventListener("click", async () => {
+    if (!viewedFile || control.disabled) return;
+    control.disabled = true;
+    const snapshot = viewedFile;
+    viewStatus.textContent = "";
+    try {
+      const message = await action(snapshot);
+      if (viewedFile === snapshot) viewStatus.textContent = message || "";
+    } catch (error) {
+      if (viewedFile === snapshot) viewStatus.textContent = error.message || "Операция не выполнена.";
+    } finally { control.disabled = false; }
+  });
+}
+viewAction(".np-view-export", async file => await request("export", file.id) ? "Файл сохранён" : "");
+viewAction(".np-view-system", async file => { await request("openFile", file.id); });
+viewAction(".np-view-copy", async file => {
+  if (!await request("copyPicture", file.id)) {
+    if (viewedFile !== file || !viewImage.naturalWidth) return "";
+    const canvas = document.createElement("canvas");
+    const scale = Math.min(1, 2000 / Math.max(viewImage.naturalWidth, viewImage.naturalHeight));
+    canvas.width = Math.max(1, Math.round(viewImage.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(viewImage.naturalHeight * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Не удалось подготовить изображение.");
+    context.drawImage(viewImage, 0, 0, canvas.width, canvas.height);
+    try {
+      const base64 = canvas.toDataURL("image/png").split(",")[1];
+      await request("copyRaster", { id: file.id, base64 });
+    } finally { canvas.width = canvas.height = 0; }
+  }
+  return "Изображение скопировано";
+});
+const viewObserver = new ResizeObserver(() => {
+  if (viewer.open) resizeImage(viewZoom);
+});
+viewObserver.observe(viewStage);
+
 function renderFiles() {
   const pictures = root.querySelector(".np-images");
   const other = root.querySelector(".np-files");
@@ -160,16 +462,28 @@ function renderFiles() {
     if (!file) continue;
     const row = document.createElement("div");
     row.className = "np-attachment";
-    const previewable = Boolean(file.imageType) && file.size <= limits.file;
-    const action = button(file.name, "np-file");
-    action.setAttribute("aria-label", (previewable ? "Открыть " : "Сохранить копию ") + file.name);
+    const previewable = Boolean(file.imageType);
+    const action = button(file.name, previewable ? "np-thumb" : "np-file");
+    if (previewable) {
+      const thumbnail = document.createElement("img");
+      thumbnail.src = picturePath(id, true);
+      thumbnail.alt = "";
+      thumbnail.loading = "lazy";
+      thumbnail.decoding = "async";
+      thumbnail.addEventListener("error", () => thumbnail.remove(), { once: true });
+      const caption = document.createElement("span");
+      caption.textContent = file.name;
+      action.replaceChildren(thumbnail, caption);
+    }
+    action.setAttribute("aria-label", (previewable ? "Открыть изображение " : "Открыть в Windows ") + file.name);
     action.addEventListener("click", () => {
-      if (!previewable) { request("export", id).catch(report); return; }
+      if (!previewable) { request("openFile", id).catch(report); return; }
+      viewedFile = file;
+      viewStatus.textContent = "";
       viewer.querySelector(".np-view-title").textContent = file.name;
-      const image = viewer.querySelector("img");
-      image.alt = file.name;
-      image.src = picturePath(id);
+      viewImage.alt = file.name;
       viewer.showModal();
+      viewImage.src = picturePath(id);
     });
     const remove = button("×", "np-remove");
     remove.setAttribute("aria-label", "Убрать " + file.name);
@@ -179,6 +493,12 @@ function renderFiles() {
       renderFiles();
     });
     row.append(action, remove);
+    if (!previewable) {
+      const saveCopy = button("↓", "np-file-save");
+      saveCopy.setAttribute("aria-label", "Сохранить копию " + file.name);
+      saveCopy.addEventListener("click", () => request("export", id).then(saved => { if (saved) show("Файл сохранён"); }).catch(report));
+      row.insertBefore(saveCopy, remove);
+    }
     (previewable ? pictures : other).append(row);
   }
 }
@@ -219,15 +539,25 @@ root.querySelector(".np-file").addEventListener("click", async () => {
   busy = true;
   try {
     const picked = await request("pick");
-    appendFiles(picked, revision);
-    show(draftFiles.length === limits.count ? "Достигнут предел числа вложений в задаче." : "");
+    appendFiles(picked.files, revision);
+    show(picked.errors.length ? picked.errors.join("\n") : draftFiles.length === limits.count ? "Достигнут предел числа вложений в задаче." : "");
   } catch (error) { report(error); }
   finally { busy = false; }
 });
 root.querySelector(".np-add").addEventListener("click", () => openNote(null));
 viewer.querySelector(".np-view-close").addEventListener("click", () => viewer.close());
-viewer.addEventListener("close", () => viewer.querySelector("img").removeAttribute("src"));
-viewer.querySelector("img").addEventListener("error", () => { if (viewer.open) viewer.close(); show("Не удалось открыть изображение."); });
+viewer.addEventListener("close", () => {
+  viewZoom = 1;
+  viewedFile = null;
+  viewStatus.textContent = "";
+  viewImage.removeAttribute("src");
+  viewImage.removeAttribute("style");
+  viewStage.scrollTo(0, 0);
+  viewer.querySelector('[data-zoom="fit"]').textContent = "100%";
+});
+viewImage.addEventListener("error", () => {
+  if (viewer.open) { viewer.close(); show("Не удалось открыть изображение."); }
+});
 
 const dropZone = root.querySelector(".np-rich-wrap");
 const hasFiles = event => Array.from(event.dataTransfer?.types || []).includes("Files");
@@ -273,6 +603,7 @@ form.addEventListener("submit", async event => {
       title: fields.title.value,
       body: JSON.stringify(editor.getJSON()),
       priority: fields.priority.value,
+      groupId: fields.group.value || null,
       deadline: deadline?.toISOString() ?? null,
       reminder: time?.toISOString() ?? null,
       files: draftFiles,
@@ -340,6 +671,7 @@ observer.observe(layout);
 
 window.addEventListener("pagehide", () => {
   observer.disconnect();
+  viewObserver.disconnect();
   bridge?.removeEventListener("message", accept);
   for (const pending of requests.values()) clearTimeout(pending.timeout);
   requests.clear();
@@ -348,6 +680,7 @@ window.addEventListener("pagehide", () => {
 
 request("read").then(state => {
   notes = state.notes;
+  groups = state.groups;
   state.attachments.forEach(file => files.set(file.id, file));
   preferredSplit = state.split;
   resize(preferredSplit);

@@ -1,8 +1,12 @@
 using System.Text.Json;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 namespace DeadlineNotes;
+
+internal sealed record AttachmentUiTestHooks(Action<string> Open, Func<string?> Save, Action<Bitmap> Copy);
 
 internal sealed class EditorWindow : Form
 {
@@ -12,16 +16,23 @@ internal sealed class EditorWindow : Form
     private readonly NoteStore _store;
     private readonly string _directory;
     private readonly Action _stateChanged;
+    private readonly Func<string[]?>? _testFilePicker;
+    private readonly AttachmentUiTestHooks? _testAttachments;
+    private bool _dialogPending;
     private readonly TaskCompletionSource<CoreWebView2> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal Task<CoreWebView2> Ready => _ready.Task;
-    private static readonly HashSet<string> UiAssets = ["/index.html", "/notes.css", "/bundle.js"];
+    private static readonly HashSet<string> UiAssets = ["/index.html", "/notes.css", "/bundle.js", "/icon.png"];
 
-    internal EditorWindow(NoteStore store, string directory, Action stateChanged)
+    internal EditorWindow(NoteStore store, string directory, Action stateChanged,
+        Func<string[]?>? testFilePicker = null, AttachmentUiTestHooks? testAttachments = null)
     {
         _store = store;
         _directory = directory;
         _stateChanged = stateChanged;
+        _testFilePicker = testFilePicker;
+        _testAttachments = testAttachments;
         Text = "Заметки";
+        Icon = NotesIcon.Shared;
         Width = 1060;
         Height = 800;
         MinimumSize = new Size(480, 440);
@@ -42,6 +53,7 @@ internal sealed class EditorWindow : Form
             browser.Settings.AreDefaultContextMenusEnabled = false;
             browser.Settings.AreHostObjectsAllowed = false;
             browser.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            browser.Settings.IsZoomControlEnabled = false;
             browser.Settings.IsStatusBarEnabled = false;
             browser.Settings.IsGeneralAutofillEnabled = false;
             browser.Settings.IsPasswordAutosaveEnabled = false;
@@ -82,27 +94,70 @@ internal sealed class EditorWindow : Form
             {
                 var leaf = uri.AbsolutePath[1..];
                 var bytes = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "ui", leaf));
-                var media = leaf.EndsWith(".js", StringComparison.Ordinal) ? "text/javascript" : leaf.EndsWith(".css", StringComparison.Ordinal) ? "text/css" : "text/html";
+                var media = leaf switch { "bundle.js" => "text/javascript", "notes.css" => "text/css", "icon.png" => "image/png", _ => "text/html" };
                 args.Response = environment.CreateWebResourceResponse(new MemoryStream(bytes, writable: false), 200, "OK",
                     $"Content-Type: {media}; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store");
             }
-            else if (uri.AbsolutePath.StartsWith("/picture/", StringComparison.Ordinal) &&
-                Guid.TryParseExact(uri.AbsolutePath[9..], "N", out var id))
+            else if ((uri.AbsolutePath.StartsWith("/picture/", StringComparison.Ordinal) ||
+                      uri.AbsolutePath.StartsWith("/thumbnail/", StringComparison.Ordinal)) &&
+                Guid.TryParseExact(uri.AbsolutePath[(uri.AbsolutePath.LastIndexOf('/') + 1)..], "N", out var id))
             {
                 var attachment = _store.State.Attachments.SingleOrDefault(file => file.Id == id);
                 if (attachment?.ImageType is not ("image/png" or "image/jpeg" or "image/gif" or "image/webp")
-                    || attachment.Size > NoteStore.TransferLimit) return;
+                    || attachment.Size > NoteStore.FileLimit) return;
                 var path = _store.PathFor(id);
                 using var input = File.OpenRead(path);
-                if (input.Length != attachment.Size || input.Length > NoteStore.TransferLimit) return;
-                var bytes = new byte[(int)input.Length];
-                input.ReadExactly(bytes);
-                if (NoteStore.DetectImage(bytes) != attachment.ImageType) return;
-                args.Response = environment.CreateWebResourceResponse(new MemoryStream(bytes, writable: false), 200, "OK",
-                    $"Content-Type: {attachment.ImageType}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store");
+                if (input.Length != attachment.Size || input.Length > NoteStore.FileLimit) return;
+                var thumbnail = uri.AbsolutePath.StartsWith("/thumbnail/", StringComparison.Ordinal);
+                var image = RenderPicture(input, attachment.ImageType, thumbnail ? 340 : 2600);
+                if (image is null && attachment.ImageType == "image/webp" && input.Length <= NoteStore.TransferLimit)
+                {
+                    // The Windows GDI+ codecs may not decode WebP. WebView2 can display the validated raster directly.
+                    input.Position = 0;
+                    var bytes = new byte[(int)input.Length];
+                    input.ReadExactly(bytes);
+                    if (NoteStore.DetectImage(bytes) != attachment.ImageType) return;
+                    args.Response = environment.CreateWebResourceResponse(new MemoryStream(bytes, writable: false), 200, "OK",
+                        "Content-Type: image/webp\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store");
+                }
+                else if (image is not null)
+                    args.Response = environment.CreateWebResourceResponse(image, 200, "OK",
+                        "Content-Type: image/png\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store");
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+    }
+
+    /// <summary>Produces a bounded raster preview without retaining the source image or its file handle.</summary>
+    private static MemoryStream? RenderPicture(Stream input, string media, int maxEdge)
+    {
+        Span<byte> signature = stackalloc byte[16];
+        var length = input.ReadAtLeast(signature, signature.Length, false);
+        if (NoteStore.DetectImage(signature[..length]) != media) return null;
+        input.Position = 0;
+        try
+        {
+            using var original = Image.FromStream(input, useEmbeddedColorManagement: false);
+            if ((long)original.Width * original.Height > 40_000_000) return null;
+            var scale = Math.Min(1d, (double)maxEdge / Math.Max(original.Width, original.Height));
+            using var bitmap = new Bitmap(Math.Max(1, (int)Math.Round(original.Width * scale)),
+                Math.Max(1, (int)Math.Round(original.Height * scale)), PixelFormat.Format32bppPArgb);
+            using var graphics = Graphics.FromImage(bitmap);
+            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            graphics.DrawImage(original, 0, 0, bitmap.Width, bitmap.Height);
+            var preview = new MemoryStream();
+            try
+            {
+                bitmap.Save(preview, ImageFormat.Png);
+                preview.Position = 0;
+                return preview;
+            }
+            catch { preview.Dispose(); throw; }
+        }
+        catch (Exception exception) when (exception is ArgumentException or System.Runtime.InteropServices.ExternalException or OutOfMemoryException)
+        {
+            return null;
+        }
     }
 
     private void Message(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
@@ -118,14 +173,35 @@ internal sealed class EditorWindow : Form
             ticket = root.GetProperty("ticket").GetInt32();
             var action = root.GetProperty("action").GetString();
             var body = root.TryGetProperty("data", out var data) ? data : default;
+            if (action == "pick")
+            {
+                AfterWebMessage(ticket, Pick);
+                return;
+            }
+            if (action == "export")
+            {
+                var id = body.GetGuid();
+                AfterWebMessage(ticket, () => Export(id));
+                return;
+            }
+            if (action == "openFile")
+            {
+                var id = body.GetGuid();
+                AfterWebMessage(ticket, () => OpenFile(id));
+                return;
+            }
             object? result = action switch
             {
                 "read" => _store.State,
                 "save" => Save(body.Deserialize<NoteInput>(NoteStore.Json) ?? throw new InvalidDataException()),
+                "deleteNote" => DeleteNote(body.GetGuid()),
+                "saveGroup" => SaveGroup(body.Deserialize<GroupInput>(NoteStore.Json) ?? throw new InvalidDataException()),
+                "deleteGroup" => DeleteGroup(body.GetGuid()),
+                "collapseGroup" => _store.CollapseGroup(body.Deserialize<GroupCollapse>(NoteStore.Json) ?? throw new InvalidDataException()),
                 "resize" => SaveSplit(body.GetDouble()),
-                "pick" => Pick(),
                 "attach" => Attach(body),
-                "export" => Export(body.GetGuid()),
+                "copyPicture" => CopyPicture(body.GetGuid()),
+                "copyRaster" => CopyRaster(body),
                 _ => throw new InvalidDataException("Неизвестная команда.")
             };
             Respond(ticket, result, null);
@@ -136,6 +212,52 @@ internal sealed class EditorWindow : Form
         {
             Respond(ticket, null, "Операция не выполнена. Проверьте данные и доступ к локальному хранилищу.");
         }
+    }
+
+    /// <summary>Opens native dialogs after the WebView2 event returns to avoid nested event dispatch.</summary>
+    private void AfterWebMessage(int ticket, Func<object?> operation)
+    {
+        if (_dialogPending)
+        {
+            Respond(ticket, null, "Сначала закройте открытое окно выбора файла.");
+            return;
+        }
+        _dialogPending = true;
+        // Schedule the modal operation on the UI message loop, outside WebMessageReceived.
+        BeginInvoke((Action)(() =>
+        {
+            try
+            {
+                if (!IsDisposed) Respond(ticket, operation(), null);
+            }
+            catch (InvalidDataException error) { Respond(ticket, null, error.Message); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException or System.ComponentModel.Win32Exception)
+            {
+                Respond(ticket, null, "Не удалось открыть выбранный файл или записать его копию. Проверьте права доступа и свободное место.");
+            }
+            finally { _dialogPending = false; }
+        }));
+    }
+
+    private bool DeleteNote(Guid id)
+    {
+        var deleted = _store.DeleteNote(id);
+        if (deleted) _stateChanged();
+        return deleted;
+    }
+
+    private NoteGroup SaveGroup(GroupInput input)
+    {
+        var group = _store.SaveGroup(input);
+        _stateChanged();
+        return group;
+    }
+
+    private bool DeleteGroup(Guid id)
+    {
+        var deleted = _store.DeleteGroup(id);
+        if (deleted) _stateChanged();
+        return deleted;
     }
 
     private Note Save(NoteInput input)
@@ -151,19 +273,36 @@ internal sealed class EditorWindow : Form
         return _store.State.Split;
     }
 
-    private Attachment[] Pick()
+    private sealed record PickResult(Attachment[] Files, string[] Errors);
+
+    private PickResult Pick()
+    {
+        var paths = _testFilePicker is null ? PickFromWindows() : _testFilePicker();
+        if (paths is null) return new([], []);
+        if (paths.Length > 10) throw new InvalidDataException("За раз можно выбрать до 10 файлов.");
+        var results = new List<Attachment>();
+        var errors = new List<string>();
+        foreach (var path in paths)
+        {
+            var name = Path.GetFileName(path);
+            try
+            {
+                using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                results.Add(_store.Import(name, input));
+            }
+            catch (InvalidDataException error) { errors.Add($"{name} · {error.Message}"); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                errors.Add($"{name} · файл недоступен или его копию не удалось сохранить.");
+            }
+        }
+        return new([.. results], [.. errors]);
+    }
+
+    private string[]? PickFromWindows()
     {
         using var picker = new OpenFileDialog { Multiselect = true, CheckFileExists = true, DereferenceLinks = false };
-        if (picker.ShowDialog(this) != DialogResult.OK) return [];
-        if (picker.FileNames.Length > 10 || picker.FileNames.Any(path => new FileInfo(path).Length > NoteStore.FileLimit))
-            throw new InvalidDataException("За раз можно выбрать до 10 файлов размером не более 64 МБ каждый.");
-        var results = new List<Attachment>();
-        foreach (var path in picker.FileNames)
-        {
-            using var input = File.OpenRead(path);
-            results.Add(_store.Import(Path.GetFileName(path), input));
-        }
-        return [.. results];
+        return picker.ShowDialog(this) == DialogResult.OK ? picker.FileNames : null;
     }
 
     private Attachment Attach(JsonElement item)
@@ -177,11 +316,71 @@ internal sealed class EditorWindow : Form
 
     private bool Export(Guid id)
     {
-        var file = _store.State.Attachments.SingleOrDefault(item => item.Id == id) ?? throw new InvalidDataException("Вложение отсутствует.");
-        using var picker = new SaveFileDialog { FileName = file.Name, OverwritePrompt = true, AddExtension = false };
-        if (picker.ShowDialog(this) != DialogResult.OK) return false;
-        File.Copy(_store.PathFor(id), picker.FileName, overwrite: true);
+        var file = FindAttachment(id);
+        string? path;
+        if (_testAttachments is not null) path = _testAttachments.Save();
+        else
+        {
+            using var picker = new SaveFileDialog { FileName = file.Name, OverwritePrompt = true, AddExtension = false };
+            path = picker.ShowDialog(this) == DialogResult.OK ? picker.FileName : null;
+        }
+        if (path is null) return false;
+        File.Copy(_store.PathFor(id), path, overwrite: true);
         return true;
+    }
+
+    private Attachment FindAttachment(Guid id) =>
+        _store.State.Attachments.SingleOrDefault(item => item.Id == id) ?? throw new InvalidDataException("Вложение отсутствует.");
+
+    private bool OpenFile(Guid id)
+    {
+        var file = FindAttachment(id);
+        var path = WindowsAttachments.PrepareCopy(_store.PathFor(id), _directory, file);
+        return WindowsAttachments.Open(path, Handle, _testAttachments?.Open);
+    }
+
+    private bool CopyPicture(Guid id)
+    {
+        var file = FindAttachment(id);
+        if (file.ImageType is null) throw new InvalidDataException("Прикреплённый файл не является изображением.");
+        using var input = File.OpenRead(_store.PathFor(id));
+        if (input.Length != file.Size || input.Length > NoteStore.FileLimit)
+            throw new InvalidDataException("Не удалось прочитать оригинал изображения.");
+        using var rendered = RenderPicture(input, file.ImageType, 4096);
+        if (rendered is null) return false;
+        SetClipboardImage(rendered);
+        return true;
+    }
+
+    private bool CopyRaster(JsonElement item)
+    {
+        var file = FindAttachment(item.GetProperty("id").GetGuid());
+        if (file.ImageType is null) throw new InvalidDataException("Прикреплённый файл не является изображением.");
+        var base64 = item.GetProperty("base64").GetString() ?? throw new InvalidDataException();
+        if (base64.Length > NoteStore.TransferLimit / 3 * 4) throw new InvalidDataException("Изображение слишком велико для копирования.");
+        using var bytes = new MemoryStream(Convert.FromBase64String(base64), writable: false);
+        using var rendered = RenderPicture(bytes, "image/png", 2600);
+        if (rendered is null) throw new InvalidDataException("Не удалось подготовить изображение.");
+        SetClipboardImage(rendered);
+        return true;
+    }
+
+    private void SetClipboardImage(Stream raster)
+    {
+        using var image = Image.FromStream(raster);
+        using var bitmap = new Bitmap(image);
+        if (_testAttachments is not null)
+        {
+            _testAttachments.Copy(bitmap);
+            return;
+        }
+        var data = new DataObject();
+        data.SetImage(bitmap);
+        try { Clipboard.SetDataObject(data, copy: true, retryTimes: 5, retryDelay: 50); }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            throw new InvalidDataException("Буфер обмена занят. Попробуйте скопировать изображение ещё раз.");
+        }
     }
 
     private void Respond(int ticket, object? result, string? error)
