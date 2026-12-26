@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'">
+  <title>Заметки</title>
+  <link rel="stylesheet" href="notes.css">
+</head>
+<body>
+<div id="notes-preview">
+  <header class="np-top"><span class="np-logo" aria-hidden="true">▤</span><strong>Заметки</strong><button type="button" class="np-add">＋ Новая задача</button></header>
+  <div class="np-layout">
+    <section class="np-list" aria-label="Список задач">
+      <h2>Мои заметки</h2>
+      <div class="np-items"></div>
+    </section>
+    <div class="np-divider" role="separator" aria-label="Ширина списка заметок" aria-orientation="vertical" aria-controls="np-task-editor" aria-valuemin="0" aria-valuemax="100" aria-valuenow="36" tabindex="0"></div>
+    <form class="np-editor" id="np-task-editor">
+      <h2>Карточка задачи</h2>
+      <label>Заголовок<input name="title" required maxlength="100"></label>
+      <div class="np-rich-wrap">
+        <span>Заметка</span>
+        <div class="np-tools" aria-label="Форматирование">
+          <button type="button" data-format="bold" aria-label="Полужирный"><b>Ж</b></button>
+          <button type="button" data-format="italic" aria-label="Курсив"><i>К</i></button>
+          <button type="button" data-format="bulletList" aria-label="Маркированный список">• Список</button>
+        </div>
+        <div class="np-rich"></div>
+      </div>
+      <section class="np-media" aria-label="Вложения">
+        <div class="np-media-head"><button type="button" class="np-file">＋ Прикрепить файл</button></div>
+        <p class="np-feedback" role="status"></p>
+        <div class="np-images"></div>
+        <div class="np-files"></div>
+      </section>
+      <label>Приоритет<select name="priority" data-priority="high">
+        <option value="low">Низкий</option>
+        <option value="medium">Средний</option>
+        <option value="high" selected>Высокий</option>
+      </select></label>
+      <fieldset><legend>Дедлайн</legend><div class="np-deadline">
+        <label>Дата<input name="deadline" type="date"></label>
+        <label>Время<input name="dueTime" type="text" inputmode="numeric" placeholder="ЧЧ:ММ" aria-label="Время дедлайна в формате ЧЧ:ММ" maxlength="5" pattern="(?:[01][0-9]|2[0-3]):?[0-5][0-9]"></label>
+      </div></fieldset>
+      <div class="np-reminder">
+        <label class="np-check"><input name="reminder" type="checkbox" checked> Напомнить о дедлайне</label>
+        <div class="np-offset"><span>За</span><input name="amount" type="number" min="1" max="365" value="2" aria-label="Величина интервала"><select name="unit" aria-label="Единица интервала"><option value="days">дн.</option><option value="hours">ч.</option></select><span>до срока</span></div>
+        <output class="np-when" aria-live="polite"></output>
+      </div>
+      <div class="np-bottom"><span class="np-created">Новая задача</span><button type="submit">Сохранить</button></div>
+    </form>
+  </div>
+  <dialog class="np-viewer" aria-label="Просмотр скриншота">
+    <header><strong class="np-view-title">Скриншот</strong><button type="button" class="np-view-close">Закрыть</button></header>
+    <img alt="">
+  </dialog>
+</div>
+
+<script src="bundle.js" defer></script>
+</body>
+</html>

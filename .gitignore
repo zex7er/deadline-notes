@@ -1,0 +1,12 @@
+bin/
+obj/
+dist/
+ui/bundle.js
+node_modules/
+.pnpm-store/
+.build/
+*.user
+.env
+.env.*
+*.pfx
+*.pem

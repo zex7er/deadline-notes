@@ -1,0 +1,162 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace DeadlineNotes;
+
+internal sealed record Note(Guid Id, string Title, string Body, string Priority,
+    DateTimeOffset Created, DateTimeOffset? Deadline, DateTimeOffset? Reminder, DateTimeOffset? Acknowledged, Guid[] Files,
+    int ReminderAmount, string ReminderUnit);
+internal sealed record Attachment(Guid Id, string Name, long Size, string? ImageType);
+internal sealed record NotesState(Note[] Notes, Attachment[] Attachments, double Split);
+internal sealed record NoteInput(Guid? Id, string Title, string Body, string Priority,
+    DateTimeOffset? Deadline, DateTimeOffset? Reminder, Guid[] Files, int ReminderAmount, string ReminderUnit);
+
+internal sealed class NoteStore
+{
+    internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { MaxDepth = 40 };
+    internal const int TransferLimit = 12 * 1024 * 1024;
+    internal const long FileLimit = 64L * 1024 * 1024;
+    private const int StateLimit = 32 * 1024 * 1024;
+    private static readonly Regex UnsafeNameCharacters = new(@"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", RegexOptions.Compiled);
+    private readonly string _statePath;
+    private readonly string _fileDirectory;
+    internal NotesState State { get; private set; }
+
+    internal NoteStore(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        _statePath = Path.Combine(directory, "notes.json");
+        _fileDirectory = Path.Combine(directory, "files");
+        Directory.CreateDirectory(_fileDirectory);
+        if (File.Exists(_statePath))
+        {
+            if (new FileInfo(_statePath).Length > StateLimit) throw new InvalidDataException();
+            using var input = File.OpenRead(_statePath);
+            State = JsonSerializer.Deserialize<NotesState>(input, Json) ?? throw new InvalidDataException();
+            if (State.Notes is null || State.Attachments is null) throw new InvalidDataException();
+        }
+        else State = new([], [], 36);
+    }
+
+    /// <summary>Persists a validated note and preserves its original publication time.</summary>
+    internal Note Save(NoteInput input, DateTimeOffset now)
+    {
+        if (input.Title is null || input.Body is null || input.Files is null ||
+            input.Title.Trim().Length is < 1 or > 120 || input.Body.Length > 250_000 ||
+            input.Priority is not ("low" or "medium" or "high") || input.Files.Length > 32 ||
+            input.Files.Distinct().Count() != input.Files.Length ||
+            input.ReminderAmount is < 1 or > 365 || input.ReminderUnit is not ("days" or "hours") ||
+            input.Reminder is { } reminder && (input.Deadline is null || reminder >= input.Deadline))
+            throw new InvalidDataException("Проверьте заголовок, сроки и вложения.");
+        var known = State.Attachments.Select(file => file.Id).ToHashSet();
+        if (input.Files.Any(id => !known.Contains(id))) throw new InvalidDataException("Вложение отсутствует.");
+        var previous = State.Notes.SingleOrDefault(note => note.Id == input.Id);
+        if (input.Id is not null && previous is null) throw new InvalidDataException("Заметка отсутствует.");
+        if (previous is null && State.Notes.Length >= 4_000) throw new InvalidDataException("Достигнут предел числа заметок.");
+        var sameReminder = previous?.Reminder == input.Reminder && previous?.Deadline == input.Deadline;
+        var result = new Note(previous?.Id ?? Guid.NewGuid(), input.Title.Trim(), input.Body, input.Priority,
+            previous?.Created ?? now, input.Deadline?.ToUniversalTime(), input.Reminder?.ToUniversalTime(),
+            sameReminder ? previous?.Acknowledged : null, input.Files, input.ReminderAmount, input.ReminderUnit);
+        var notes = previous is null ? [result, .. State.Notes] : State.Notes.Select(note => note.Id == result.Id ? result : note).ToArray();
+        Commit(State with { Notes = notes });
+        return result;
+    }
+
+    /// <summary>Finds every due, unacknowledged reminder, including reminders with identical times.</summary>
+    internal Note[] Due(DateTimeOffset now) => State.Notes
+        .Where(note => note.Reminder is { } time && time <= now && note.Acknowledged is null)
+        .OrderBy(note => note.Reminder).ThenBy(note => note.Id).ToArray();
+
+    internal void Acknowledge(Guid id, DateTimeOffset expected, DateTimeOffset now)
+    {
+        var note = State.Notes.SingleOrDefault(item => item.Id == id);
+        if (note?.Reminder != expected || note.Acknowledged is not null || expected > now) return;
+        Commit(State with { Notes = State.Notes.Select(item => item.Id == id ? item with { Acknowledged = now } : item).ToArray() });
+    }
+
+    internal void Resize(double split)
+    {
+        if (!double.IsFinite(split) || split is < 1 or > 99 || Math.Abs(State.Split - split) < 0.05) return;
+        Commit(State with { Split = split });
+    }
+
+    /// <summary>Stores an attachment under a generated identifier, independently of the display name.</summary>
+    internal Attachment Import(string name, Stream input)
+    {
+        if (State.Attachments.Length >= 2_000) throw new InvalidDataException("Достигнут предел числа вложений.");
+        var safeName = UnsafeNameCharacters.Replace(Path.GetFileName(name), "").Trim();
+        if (safeName.Length == 0) safeName = "Вложение";
+        if (safeName.Length > 150) safeName = safeName[..150];
+        if (input.CanSeek && input.Length > FileLimit) throw new InvalidDataException("Файл больше 64 МБ.");
+        var id = Guid.NewGuid();
+        var path = PathFor(id);
+        var created = false;
+        try
+        {
+            using var output = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            created = true;
+            var buffer = new byte[64 * 1024];
+            long written = 0;
+            int count;
+            while ((count = input.Read(buffer)) > 0)
+            {
+                written += count;
+                if (written > FileLimit) throw new InvalidDataException("Файл больше 64 МБ.");
+                output.Write(buffer, 0, count);
+            }
+            output.Position = 0;
+            Span<byte> signature = stackalloc byte[16];
+            var length = output.ReadAtLeast(signature, signature.Length, false);
+            var imageType = DetectImage(signature[..length]);
+            output.Flush(true);
+            var attachment = new Attachment(id, safeName, written, imageType);
+            Commit(State with { Attachments = [.. State.Attachments, attachment] });
+            return attachment;
+        }
+        catch
+        {
+            if (created) File.Delete(path);
+            throw;
+        }
+    }
+
+    internal void CleanupDraftFiles()
+    {
+        var referenced = State.Notes.SelectMany(note => note.Files).ToHashSet();
+        var keep = State.Attachments.Where(file => referenced.Contains(file.Id)).ToArray();
+        if (keep.Length == State.Attachments.Length) return;
+        var discard = State.Attachments.Where(file => !referenced.Contains(file.Id)).ToArray();
+        Commit(State with { Attachments = keep });
+        foreach (var file in discard)
+        {
+            try { File.Delete(PathFor(file.Id)); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    internal string PathFor(Guid id) => Path.Combine(_fileDirectory, id.ToString("N") + ".bin");
+
+    internal static string? DetectImage(ReadOnlySpan<byte> prefix)
+    {
+        if (prefix.StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })) return "image/png";
+        if (prefix.StartsWith(new byte[] { 255, 216, 255 })) return "image/jpeg";
+        if (prefix.StartsWith("GIF87a"u8) || prefix.StartsWith("GIF89a"u8)) return "image/gif";
+        if (prefix.Length >= 12 && prefix[..4].SequenceEqual("RIFF"u8) && prefix[8..12].SequenceEqual("WEBP"u8)) return "image/webp";
+        return null;
+    }
+
+    private void Commit(NotesState next)
+    {
+        var encoded = JsonSerializer.SerializeToUtf8Bytes(next, Json);
+        if (encoded.Length > StateLimit) throw new InvalidDataException("Достигнут предел размера заметок.");
+        var temporary = _statePath + ".tmp";
+        using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            output.Write(encoded);
+            output.Flush(true);
+        }
+        File.Move(temporary, _statePath, overwrite: true);
+        State = next;
+    }
+}
