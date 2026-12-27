@@ -5,7 +5,24 @@ namespace DeadlineNotes;
 
 internal sealed record Note(Guid Id, string Title, string Body, string Priority,
     DateTimeOffset Created, DateTimeOffset? Deadline, DateTimeOffset? Reminder, DateTimeOffset? Acknowledged, Guid[] Files,
-    int ReminderAmount, string ReminderUnit, Guid? GroupId = null);
+    int ReminderAmount, string ReminderUnit, Guid? GroupId = null)
+{
+    // Acknowledging a custom reminder never suppresses a distinct one-hour reminder.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? HourAcknowledged { get; init; }
+
+    internal DateTimeOffset? HourReminder => Deadline is { } deadline && deadline >= DateTimeOffset.MinValue.AddHours(1)
+        ? deadline.AddHours(-1) : null;
+
+    // Earlier versions stored an acknowledgement for a manually selected one-hour reminder here.
+    internal DateTimeOffset? EffectiveHourAcknowledged =>
+        HourAcknowledged ?? (HourReminder is { } hour && Reminder == hour ? Acknowledged : null);
+}
+
+internal sealed record DueReminder(Note Note, DateTimeOffset? Custom, DateTimeOffset? Hour)
+{
+    internal DateTimeOffset Time => Custom is { } custom && (Hour is null || custom <= Hour) ? custom : Hour!.Value;
+}
 internal sealed record Attachment(Guid Id, string Name, long Size, string? ImageType);
 internal sealed record NoteGroup(Guid Id, string Name, bool Collapsed, bool Pinned = false);
 internal sealed record DeletedNote(Note Note, DateTimeOffset DeletedAt);
@@ -31,7 +48,7 @@ internal sealed partial class NoteStore
     internal const int TransferLimit = 12 * 1024 * 1024;
     internal const long FileLimit = 64L * 1024 * 1024;
     private const int StateLimit = 32 * 1024 * 1024;
-    // At most 4,000 active notes can add an acknowledgement timestamp.
+    // At most 4,000 active notes can add up to two acknowledgement timestamps each.
     private const int RecoveryLimit = StateLimit + 1024 * 1024;
     private static readonly Regex UnsafeNameCharacters = new(@"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", RegexOptions.Compiled);
     private readonly string _statePath;
@@ -111,10 +128,17 @@ internal sealed partial class NoteStore
         var previous = State.Notes.SingleOrDefault(note => note.Id == input.Id);
         if (input.Id is not null && previous is null) throw new InvalidDataException("Заметка отсутствует.");
         if (previous is null && State.Notes.Length >= 4_000) throw new InvalidDataException("Достигнут предел числа заметок.");
-        var sameReminder = previous?.Reminder == input.Reminder && previous?.Deadline == input.Deadline;
+        var sameDeadline = previous?.Deadline == input.Deadline;
+        var sameReminder = sameDeadline && previous?.Reminder == input.Reminder;
+        var hourAcknowledged = sameDeadline ? previous?.EffectiveHourAcknowledged : null;
+        var customAcknowledged = sameReminder ? previous?.Acknowledged
+            : previous?.HourReminder is { } hour && input.Reminder == hour ? hourAcknowledged : null;
         var result = new Note(previous?.Id ?? Guid.NewGuid(), input.Title.Trim(), input.Body, input.Priority,
             previous?.Created ?? now, input.Deadline?.ToUniversalTime(), input.Reminder?.ToUniversalTime(),
-            sameReminder ? previous?.Acknowledged : null, input.Files, input.ReminderAmount, input.ReminderUnit, input.GroupId);
+            customAcknowledged, input.Files, input.ReminderAmount, input.ReminderUnit, input.GroupId)
+        {
+            HourAcknowledged = hourAcknowledged
+        };
         var notes = previous is null ? [result, .. State.Notes] : State.Notes.Select(note => note.Id == result.Id ? result : note).ToArray();
         Commit(State with { Notes = notes });
         return result;
@@ -225,16 +249,48 @@ internal sealed partial class NoteStore
         return input.Pinned;
     }
 
-    /// <summary>Finds every due, unacknowledged reminder, including reminders with identical times.</summary>
-    internal Note[] Due(DateTimeOffset now) => State.Notes
-        .Where(note => note.Reminder is { } time && time <= now && note.Acknowledged is null)
-        .OrderBy(note => note.Reminder).ThenBy(note => note.Id).ToArray();
+    internal DueReminder[] Due(DateTimeOffset now) => Due(now, out _);
 
-    internal void Acknowledge(Guid id, DateTimeOffset expected, DateTimeOffset now)
+    /// <summary>Collects all due reminders, with at most one card per task, and locates the next pending event.</summary>
+    internal DueReminder[] Due(DateTimeOffset now, out DateTimeOffset? next)
     {
-        var note = State.Notes.SingleOrDefault(item => item.Id == id);
-        if (note?.Reminder != expected || note.Acknowledged is not null || expected > now) return;
-        Commit(State with { Notes = State.Notes.Select(item => item.Id == id ? item with { Acknowledged = now } : item).ToArray() },
+        DateTimeOffset? upcoming = null;
+        var due = new List<DueReminder>();
+        foreach (var note in State.Notes)
+        {
+            var custom = Pending(note.Reminder, note.Acknowledged);
+            var hour = Pending(note.HourReminder, note.EffectiveHourAcknowledged);
+            if (custom is null && hour is null) continue;
+            due.Add(new DueReminder(note, custom, hour));
+            // An open card changes status when the deadline passes.
+            if (note.Deadline > now) Pending(note.Deadline, null);
+        }
+        next = upcoming;
+        return due.OrderBy(reminder => reminder.Time).ThenBy(reminder => reminder.Note.Id).ToArray();
+
+        DateTimeOffset? Pending(DateTimeOffset? scheduled, DateTimeOffset? acknowledged)
+        {
+            if (acknowledged is not null || scheduled is not { } time) return null;
+            if (time <= now) return time;
+            if (upcoming is null || time < upcoming) upcoming = time;
+            return null;
+        }
+    }
+
+    /// <summary>Records only the due occurrences represented by the clicked card for the current deadline.</summary>
+    internal void Acknowledge(DueReminder shown, DateTimeOffset now)
+    {
+        var note = State.Notes.SingleOrDefault(item => item.Id == shown.Note.Id);
+        if (note is null || note.Deadline != shown.Note.Deadline) return;
+        var custom = shown.Custom is { } early && early == note.Reminder && early <= now && note.Acknowledged is null;
+        var hour = shown.Hour is { } last && last == note.HourReminder && last <= now && note.EffectiveHourAcknowledged is null;
+        if (!custom && !hour) return;
+        var acknowledged = note with
+        {
+            Acknowledged = custom ? now : note.Acknowledged,
+            HourAcknowledged = hour ? now : note.HourAcknowledged
+        };
+        Commit(State with { Notes = State.Notes.Select(item => item.Id == note.Id ? acknowledged : item).ToArray() },
             acknowledging: true);
     }
 

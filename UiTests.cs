@@ -38,6 +38,7 @@ internal static class UiTests
                 if (store.State.Notes is not [{ Title: "Проверка редактора" }])
                     throw new InvalidOperationException("The saved test note did not persist.");
                 TestReminderWindow(store.State.Notes[0]);
+                TestHourlyReminderWindow(directory);
                 await TestGroupedReminders(store.State.Notes[0]);
                 var retained = references.Count(reference => reference.IsAlive);
                 Console.WriteLine($"UI: {cycles} WebView2 cycles; retained editor windows: {retained}; managed bytes: {string.Join(", ", samples)}");
@@ -87,6 +88,8 @@ internal static class UiTests
         if (await browser.ExecuteScriptAsync("Boolean(document.querySelector('.tiptap[contenteditable]'))") != "true")
             throw new InvalidOperationException("Tiptap did not initialize.");
         await WaitForUi(browser, "!document.querySelector('.np-editor').inert", "draft initialization");
+        if (write)
+            await WaitForUi(browser, "document.querySelector('.np-hour-hint')?.textContent.includes('за час')", "one-hour reminder hint");
         if (write)
         {
             // The test editor is invisible. Keep browser confirmation dialogs from blocking automated input.
@@ -471,13 +474,45 @@ internal static class UiTests
             title + " saved");
     }
 
+    // A real acknowledgement button must confirm only the occurrences represented by its card.
+    private static void TestHourlyReminderWindow(string parent)
+    {
+        var store = new NoteStore(Path.Combine(parent, "hourly-window"));
+        var now = DateTimeOffset.UtcNow;
+        var hour = now.AddHours(2);
+        store.Save(new NoteInput(null, "Проверка уведомления", "", "medium", hour.AddHours(1), now, [], 3, "hours"), now);
+        var clock = now;
+        using var window = new ReminderWindow(pending => store.Acknowledge(pending, clock))
+        {
+            ShowInTaskbar = false, Opacity = 0
+        };
+
+        void ConfirmShownReminder()
+        {
+            window.ShowNotes(ReminderRow.For(store.Due(clock), [], clock));
+            if (!window.Visible) window.Show();
+            var card = window.Controls.Find("reminderRow", true).OfType<TableLayoutPanel>().Single();
+            ((Button)card.GetControlFromPosition(1, 0)!).PerformClick();
+        }
+
+        ConfirmShownReminder();
+        if (store.Due(now).Length != 0 || store.Due(hour).Single().Custom is not null)
+            throw new InvalidOperationException("The earlier card did not acknowledge independently.");
+        clock = hour;
+        ConfirmShownReminder();
+        if (store.Due(hour.AddDays(1)).Length != 0)
+            throw new InvalidOperationException("The one-hour card did not acknowledge.");
+        window.Complete();
+        Console.WriteLine("One-hour reminder window: independent early and automatic acknowledgements passed.");
+    }
+
     private static void TestReminderWindow(Note note)
     {
         var now = DateTimeOffset.UtcNow;
         var group = new NoteGroup(Guid.NewGuid(), "Проверка группы", false);
         var rows = ReminderRow.For([
-            note with { Deadline = now.AddHours(1), GroupId = group.Id, Priority = "high" },
-            note with { Deadline = now.AddMinutes(-1), GroupId = null, Priority = "low" }
+            new(note with { Deadline = now.AddHours(1), GroupId = group.Id, Priority = "high" }, null, now),
+            new(note with { Deadline = now.AddMinutes(-1), GroupId = null, Priority = "low" }, null, now.AddHours(-1))
         ], [group], now);
         using var window = new ReminderWindow(_ => { }) { ShowInTaskbar = false, Opacity = 0 };
         window.ShowNotes(rows);
@@ -559,11 +594,11 @@ internal static class UiTests
         ReminderWindow? active = null;
         using var window = new ReminderWindow(note =>
         {
-            notes = notes.Where(item => item.Id != note.Id).ToArray();
-            active!.ShowNotes(ReminderRow.For(notes, [], now));
+            notes = notes.Where(item => item.Id != note.Note.Id).ToArray();
+            active!.ShowNotes(ReminderRow.For(notes.Select(item => new DueReminder(item, now, null)), [], now));
         }) { ShowInTaskbar = false, Opacity = 0 };
         active = window;
-        window.ShowNotes(ReminderRow.For(notes, [], now));
+        window.ShowNotes(ReminderRow.For(notes.Select(item => new DueReminder(item, now, null)), [], now));
         window.Show();
         Control Find(string name) => window.Controls.Find(name, true).Single();
         if (!window.Controls.Find("noteTitle", true).Select(label => label.Text).SequenceEqual(["Поздно 1", "В срок 3"]) ||
@@ -625,7 +660,7 @@ internal static class UiTests
         var rows = ReminderRow.For(Enumerable.Range(0, 100).Select(i => store.State.Notes[0] with
         {
             Id = Guid.NewGuid(), Title = $"Тест {i}", Deadline = now.AddMinutes(i - 50), Reminder = now.AddHours(-2)
-        }).ToArray(), [], now);
+        }).Select(note => new DueReminder(note, now, null)), [], now);
         var elapsed = Stopwatch.StartNew();
         reminders.ShowNotes(rows);
         reminders.Show();

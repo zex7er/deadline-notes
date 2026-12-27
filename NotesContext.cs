@@ -72,12 +72,7 @@ internal sealed class NotesContext : ApplicationContext
     private void CheckReminders()
     {
         var now = DateTimeOffset.UtcNow;
-        var due = _store.Due(now);
-        var next = _store.State.Notes
-            .Where(note => note.Acknowledged is null && note.Reminder > now)
-            .Select(note => note.Reminder)
-            .Concat(due.Where(note => note.Deadline > now).Select(note => note.Deadline))
-            .Min();
+        var due = _store.Due(now, out var next);
         _timer.Interval = next is { } time
             ? (int)Math.Clamp(Math.Ceiling((time - now).TotalMilliseconds), 200, 15_000)
             : 15_000;
@@ -100,10 +95,9 @@ internal sealed class NotesContext : ApplicationContext
         if (!_reminder.Visible) _reminder.Show();
     }
 
-    private void Acknowledge(Note note)
+    private void Acknowledge(DueReminder reminder)
     {
-        if (note.Reminder is not { } expected) return;
-        try { _store.Acknowledge(note.Id, expected, DateTimeOffset.UtcNow); }
+        try { _store.Acknowledge(reminder, DateTimeOffset.UtcNow); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             MessageBox.Show("Подтверждение не удалось сохранить. Напоминание остаётся открытым.", "Заметки");
@@ -134,14 +128,16 @@ internal sealed class NotesContext : ApplicationContext
     }
 }
 
-internal sealed record ReminderRow(Note Note, string Group, bool Overdue)
+internal sealed record ReminderRow(DueReminder Reminder, string Group, bool Overdue)
 {
-    internal static ReminderRow[] For(Note[] due, NoteGroup[] groups, DateTimeOffset now)
+    internal Note Note => Reminder.Note;
+
+    internal static ReminderRow[] For(IEnumerable<DueReminder> due, NoteGroup[] groups, DateTimeOffset now)
     {
         var byId = groups.ToDictionary(group => group.Id, group => group.Name);
-        return due.Select(note => new ReminderRow(note,
-            note.GroupId is { } id && byId.TryGetValue(id, out var name) ? name : "Без группы",
-            note.Deadline is { } deadline && deadline <= now)).ToArray();
+        return due.Select(reminder => new ReminderRow(reminder,
+            reminder.Note.GroupId is { } id && byId.TryGetValue(id, out var name) ? name : "Без группы",
+            reminder.Note.Deadline is { } deadline && deadline <= now)).ToArray();
     }
 
     internal string Status => Overdue ? "Просрочено" : "В срок";
@@ -176,7 +172,7 @@ internal sealed class ReminderWindow : Form
         Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty,
         BackColor = Surface
     };
-    private readonly Action<Note> _acknowledge;
+    private readonly Action<DueReminder> _acknowledge;
     private readonly Font _windowFont = new("Segoe UI", 10);
     private readonly Font _titleFont = new("Segoe UI", 10, FontStyle.Bold);
     private readonly Font _headlineFont = new("Segoe UI", 14, FontStyle.Bold);
@@ -199,7 +195,7 @@ internal sealed class ReminderWindow : Form
     private Point? _dragStart;
     private Point _windowStart;
 
-    internal ReminderWindow(Action<Note> acknowledge)
+    internal ReminderWindow(Action<DueReminder> acknowledge)
     {
         _acknowledge = acknowledge;
         Text = "Заметки · Напоминания";
@@ -443,7 +439,7 @@ internal sealed class ReminderWindow : Form
                 details.Controls.Add(tags, 0, 2);
                 details.Controls.Add(Line("deadline", $"Дедлайн · {note.Deadline?.ToLocalTime():dd.MM.yyyy HH:mm}", Color.Silver), 0, 3);
                 var button = new RoundedReminderButton { Text = "Получено", Width = 99, Height = 34, Anchor = AnchorStyles.Right };
-                button.Click += (_, _) => _acknowledge(note);
+                button.Click += (_, _) => _acknowledge(reminder.Reminder);
                 button.Enter += (_, _) =>
                 {
                     Control subject = row;

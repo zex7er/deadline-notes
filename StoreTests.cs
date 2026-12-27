@@ -15,11 +15,12 @@ internal static class StoreTests
             var second = store.Save(input with { Title = "Вторая" }, now.AddMinutes(-35));
             Ensure(store.Due(now.AddSeconds(-1)).Length == 0, "no early alerts");
             Ensure(store.Due(now).Length == 2, "both simultaneous alerts");
-            store.Acknowledge(first.Id, now.AddSeconds(-1), now);
+            var firstReminder = store.Due(now).Single(reminder => reminder.Note.Id == first.Id);
+            store.Acknowledge(firstReminder with { Custom = now.AddSeconds(-1), Hour = null }, now);
             Ensure(store.Due(now).Length == 2, "stale acknowledgement ignored");
-            store.Acknowledge(first.Id, now, now);
+            store.Acknowledge(firstReminder, now);
             store = new NoteStore(folder);
-            Ensure(store.Due(now.AddHours(8)).Single().Id == second.Id, "missed reminder restored; acknowledgement persisted");
+            Ensure(store.Due(now.AddHours(8)).Single().Note.Id == second.Id, "missed reminder restored; acknowledgement persisted");
             var changed = store.Save(input with { Id = first.Id, Title = "Новый заголовок" }, now);
             Ensure(changed.Created == first.Created && changed.Acknowledged is not null, "creation and acknowledgement preserved on edit");
             changed = store.Save(input with { Id = first.Id, Reminder = now.AddMinutes(10) }, now);
@@ -55,7 +56,7 @@ internal static class StoreTests
             store.DeleteGroup(group.Id);
             Ensure(store.State.Groups.Length == 0 && store.State.Notes.All(note => note.GroupId is null), "group removal preserves notes");
             Ensure(store.DeleteNote(second.Id).First().Note.Id == second.Id &&
-                store.Due(now).All(note => note.Id != second.Id), "trash removes pending reminders");
+                store.Due(now).All(reminder => reminder.Note.Id != second.Id), "trash removes pending reminders");
             var oldDirectory = Path.Combine(folder, "from-0.1");
             Directory.CreateDirectory(oldDirectory);
             Directory.CreateDirectory(Path.Combine(oldDirectory, "files"));
@@ -75,9 +76,9 @@ internal static class StoreTests
                 Ensure(Math.Abs(2 * (placed.X - bounds.X) + placed.Width - bounds.Width) <= 1 &&
                     Math.Abs(2 * (placed.Y - bounds.Y) + placed.Height - bounds.Height) <= 1, "reminder centered on monitor");
             }
-            var before = ReminderRow.For([first with { GroupId = group.Id, Priority = "high" }],
+            var before = ReminderRow.For([new(first with { GroupId = group.Id, Priority = "high" }, now, null)],
                 [group], now).Single();
-            var after = ReminderRow.For([first with { GroupId = group.Id, Priority = "high" }],
+            var after = ReminderRow.For([new(first with { GroupId = group.Id, Priority = "high" }, now, null)],
                 [], now.AddHours(2)).Single();
             Ensure(before.Group == group.Name && before.Status == "В срок" && before.Priority.Text == "Высокий" &&
                 after.Group == "Без группы" && after.Status == "Просрочено" &&
@@ -171,6 +172,7 @@ internal static class StoreTests
                 "trash stores only the most recent five notes, across restart");
             VerifyStaleImport(Path.Combine(folder, "stale-import"), input, now);
             VerifyDraftAndRecovery(Path.Combine(folder, "recovery"), input, now);
+            VerifyHourlyReminders(Path.Combine(folder, "hourly"), now);
             VerifyAcknowledgementAtLimit(Path.Combine(folder, "limit"), now);
             return 0;
         }
@@ -270,6 +272,59 @@ internal static class StoreTests
             File.ReadAllText(primary + ".bak") == "{broken backup", "unrecoverable snapshots remain untouched");
     }
 
+    // Exercise both reminder schedules with a simulated clock and real JSON persistence.
+    private static void VerifyHourlyReminders(string folder, DateTimeOffset now)
+    {
+        var store = new NoteStore(folder);
+        var deadline = now.AddDays(1);
+        var hour = deadline.AddHours(-1);
+        var input = new NoteInput(null, "Проверка часа", "", "medium", deadline, now, [], 1, "days");
+        var first = store.Save(input, now);
+        var second = store.Save(input with { Title = "Без своего интервала", Reminder = null }, now);
+        var exact = store.Save(input with { Title = "Ровно за час", Reminder = hour }, now);
+        _ = store.Save(input with { Title = "Только заметка", Deadline = null, Reminder = null }, now);
+        var early = store.Due(now, out var next).Single();
+        Ensure(early.Note.Id == first.Id && early.Custom == now && early.Hour is null && next == hour,
+            "only custom reminder fires early; scheduler wakes at the one-hour boundary");
+        store.Acknowledge(early, now);
+        store = new NoteStore(folder);
+        Ensure(store.Due(hour.AddSeconds(-1)).Length == 0, "automatic reminder never fires before the hour");
+        var hourly = store.Due(hour);
+        Ensure(hourly.Length == 3 && hourly.All(reminder => reminder.Hour == hour),
+            "all three tasks fire automatically, with no duplicated card for equal times");
+        Ensure(hourly.Single(reminder => reminder.Note.Id == first.Id).Custom is null &&
+            hourly.Single(reminder => reminder.Note.Id == exact.Id).Custom == hour,
+            "custom acknowledgement and coincidence are handled independently");
+        store.Acknowledge(early, hour);
+        Ensure(store.Due(hour).Length == 3, "a stale custom card cannot acknowledge a new hourly event");
+        store.Acknowledge(hourly.Single(reminder => reminder.Note.Id == second.Id), hour);
+        store.Acknowledge(hourly.Single(reminder => reminder.Note.Id == exact.Id), hour);
+        store = new NoteStore(folder);
+        Ensure(store.Due(deadline.AddHours(2)).Single().Note.Id == first.Id,
+            "only the remaining task catches up after restart, even past its deadline");
+        store.Save(input with { Id = second.Id, Reminder = hour.AddMinutes(30) }, hour);
+        Ensure(store.Due(hour).Single().Note.Id == first.Id &&
+            store.Due(hour.AddMinutes(30)).Single(item => item.Note.Id == second.Id).Hour is null,
+            "changing only the custom interval preserves the hourly acknowledgement");
+        var newDeadline = deadline.AddDays(1);
+        store.Save(input with { Id = second.Id, Deadline = newDeadline, Reminder = null }, hour);
+        Ensure(store.Due(newDeadline.AddHours(-1)).Single(item => item.Note.Id == second.Id).Hour == newDeadline.AddHours(-1),
+            "a rescheduled deadline gets a fresh hourly reminder");
+        // A 0.8.0 note explicitly set to one hour may already have been acknowledged.
+        var legacyFolder = Path.Combine(folder, "legacy");
+        Directory.CreateDirectory(legacyFolder);
+        var legacy = exact with { Acknowledged = hour };
+        var snapshot = new NotesState([legacy], [], 36, [], []);
+        File.WriteAllBytes(Path.Combine(legacyFolder, "notes.json"), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(snapshot, NoteStore.Json));
+        var legacyStore = new NoteStore(legacyFolder);
+        Ensure(legacyStore.Due(hour).Length == 0, "legacy one-hour acknowledgement is not reissued on upgrade");
+        legacyStore.Save(input with { Id = exact.Id, Reminder = null }, hour);
+        Ensure(legacyStore.Due(hour).Length == 0, "changing a legacy custom interval preserves the one-hour acknowledgement");
+
+        store.Save(input with { Id = second.Id, Deadline = null, Reminder = null }, hour);
+        Ensure(store.Due(newDeadline).All(item => item.Note.Id != second.Id), "clearing the deadline removes the automatic reminder");
+    }
+
     private static void VerifyAcknowledgementAtLimit(string folder, DateTimeOffset now)
     {
         Directory.CreateDirectory(folder);
@@ -291,9 +346,9 @@ internal static class StoreTests
         Ensure(bytes.Length == stateLimit, "fixture reaches the nominal storage limit");
         File.WriteAllBytes(Path.Combine(folder, "notes.json"), bytes);
         var store = new NoteStore(folder);
-        store.Acknowledge(notes[0].Id, now, now);
+        store.Acknowledge(store.Due(now).Single(reminder => reminder.Note.Id == notes[0].Id), now);
         store = new NoteStore(folder);
-        Ensure(store.State.Notes[0].Acknowledged == now && store.Due(now).Length == notes.Length - 1,
+        Ensure(store.State.Notes[0].Acknowledged == now && store.State.Notes[0].HourAcknowledged == now && store.Due(now).Length == notes.Length - 1,
             "acknowledgement uses reserved space and persists across restart");
     }
 

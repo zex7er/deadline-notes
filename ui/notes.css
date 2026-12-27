@@ -36,6 +36,7 @@
 #notes-preview .np-offset input{width:63px;font-variant-numeric:tabular-nums}
 #notes-preview .np-offset select{width:auto}
 #notes-preview .np-when{font-size:13px;font-weight:650}
+#notes-preview .np-hour-hint{margin:0;color:var(--quiet);font-size:12px}
 @media(max-width:600px){#notes-preview .np-layout{grid-template-columns:minmax(0,1fr)}}
 @media(pointer:coarse){#notes-preview .np-priorities label,#notes-preview .np-check,#notes-preview button:not(.np-note){min-height:44px}}
 

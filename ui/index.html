@@ -94,11 +94,12 @@
         </div>
       </div></fieldset>
       <div class="np-reminder">
-        <label class="np-check"><input name="reminder" type="checkbox" checked> Напомнить о дедлайне</label>
+        <label class="np-check"><input name="reminder" type="checkbox" checked> Дополнительное напоминание</label>
         <div class="np-offset"><span>За</span><input name="amount" type="number" min="1" max="365" value="2" aria-label="Величина интервала"><select name="unit" aria-label="Единица интервала"><option value="days">дн.</option><option value="hours">ч.</option></select><span>до срока</span></div>
         <output class="np-when" aria-live="polite"></output>
       </div>
       <div class="np-bottom"><span class="np-created">Новая задача</span><div class="np-note-actions"><button type="button" class="np-note-delete" hidden>Удалить</button><button type="submit">Сохранить</button></div></div>
+      <p class="np-hour-hint">Если задан дедлайн, приложение напомнит за час до него.</p>
     </form>
   </div>
   <dialog class="np-viewer" aria-label="Просмотр скриншота">
