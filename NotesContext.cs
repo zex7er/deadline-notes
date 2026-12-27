@@ -90,14 +90,21 @@ internal sealed class NotesContext : ApplicationContext
             return;
         }
         _shown = rows;
-        if (_reminder is null || _reminder.IsDisposed) _reminder = new ReminderWindow(Acknowledge);
+        if (_reminder is null || _reminder.IsDisposed) _reminder = new ReminderWindow(Acknowledge, AcknowledgeOverdue);
         _reminder.ShowNotes(rows);
         if (!_reminder.Visible) _reminder.Show();
     }
 
-    private void Acknowledge(DueReminder reminder)
+    private void Acknowledge(DueReminder reminder) =>
+        ConfirmReminders(now => _store.Acknowledge(reminder, now));
+
+    private void AcknowledgeOverdue(DueReminder[] reminders) =>
+        ConfirmReminders(now => _store.AcknowledgeOverdue(reminders, now));
+
+    // Refresh the native window after storage confirms the acknowledgement or reports a failure.
+    private void ConfirmReminders(Action<DateTimeOffset> persist)
     {
-        try { _store.Acknowledge(reminder, DateTimeOffset.UtcNow); }
+        try { persist(DateTimeOffset.UtcNow); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             MessageBox.Show("Подтверждение не удалось сохранить. Напоминание остаётся открытым.", "Заметки");
@@ -173,6 +180,7 @@ internal sealed class ReminderWindow : Form
         BackColor = Surface
     };
     private readonly Action<DueReminder> _acknowledge;
+    private readonly Action<DueReminder[]> _acknowledgeOverdue;
     private readonly Font _windowFont = new("Segoe UI", 10);
     private readonly Font _titleFont = new("Segoe UI", 10, FontStyle.Bold);
     private readonly Font _headlineFont = new("Segoe UI", 14, FontStyle.Bold);
@@ -195,9 +203,10 @@ internal sealed class ReminderWindow : Form
     private Point? _dragStart;
     private Point _windowStart;
 
-    internal ReminderWindow(Action<DueReminder> acknowledge)
+    internal ReminderWindow(Action<DueReminder> acknowledge, Action<DueReminder[]> acknowledgeOverdue)
     {
         _acknowledge = acknowledge;
+        _acknowledgeOverdue = acknowledgeOverdue;
         Text = "Заметки · Напоминания";
         Icon = NotesIcon.Shared;
         Width = 540;
@@ -322,11 +331,7 @@ internal sealed class ReminderWindow : Form
                 var rows = ReminderRow.Order(_rows.Where(row => row.Overdue == overdue));
                 if (rows.Length == 0) continue;
                 var key = overdue ? "overdue" : "upcoming";
-                var title = Line("reminderHeading", overdue ? "Срок истёк" : "Приближается дедлайн", Color.WhiteSmoke);
-                title.Text += $" ⋅ {rows.Length}";
-                title.Dock = DockStyle.None;
-                title.Font = _headlineFont;
-                _list.Controls.Add(title);
+                _list.Controls.Add(CreateGroupHeader(overdue, rows));
                 _list.Controls.Add(CreateCard(rows[0]));
                 if (rows.Length <= 1) continue;
                 var toggle = new Button
@@ -347,11 +352,43 @@ internal sealed class ReminderWindow : Form
                     extra.Visible = true;
                 }
             }
+            // Keep initial keyboard focus on an individual action, before the bulk action in tab order.
+            if (_list.Controls["overdueGroupHeader"] is { } header) header.TabIndex = _list.Controls.Count;
             ResizeRowsForDpi();
         }
         finally { _list.ResumeLayout(); }
         foreach (var extra in _list.Controls.OfType<ReminderViewport>())
             if (scroll.TryGetValue(extra.Name, out var y)) extra.ScrollTo(y);
+    }
+
+    // The overdue header captures the entire group, including cards in a closed drawer.
+    private Control CreateGroupHeader(bool overdue, ReminderRow[] rows)
+    {
+        var title = Line("reminderHeading", overdue ? "Срок истёк" : "Приближается дедлайн", Color.WhiteSmoke);
+        title.Text += $" ⋅ {rows.Length}";
+        title.Font = _headlineFont;
+        if (!overdue)
+        {
+            title.Dock = DockStyle.None;
+            return title;
+        }
+
+        var header = new TableLayoutPanel
+        {
+            Name = "overdueGroupHeader", ColumnCount = 2, RowCount = 1, Margin = Padding.Empty
+        };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 115));
+        header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        var button = new RoundedReminderButton
+        {
+            Name = "acknowledgeOverdue", Text = "Получить все", AccessibleName = "Подтвердить все просроченные напоминания",
+            BackColor = Surface, Margin = Padding.Empty, Anchor = AnchorStyles.Right
+        };
+        button.Click += (_, _) => _acknowledgeOverdue(rows.Select(row => row.Reminder).ToArray());
+        header.Controls.Add(title, 0, 0);
+        header.Controls.Add(button, 1, 0);
+        return header;
     }
 
     private void ToggleDrawer(bool overdue, Button toggle, ReminderViewport extra, ReminderRow[] rows)
@@ -518,6 +555,12 @@ internal sealed class ReminderWindow : Form
         foreach (Control control in _list.Controls)
         {
             if (control is Label) control.Height = ScaleToMonitor(36);
+            if (control is TableLayoutPanel { Name: "overdueGroupHeader" } header)
+            {
+                header.Height = ScaleToMonitor(36);
+                header.ColumnStyles[1].Width = ScaleToMonitor(115);
+                header.GetControlFromPosition(1, 0)!.Size = new Size(ScaleToMonitor(115), ScaleToMonitor(30));
+            }
             if (control is Button) control.Height = ScaleToMonitor(30);
             if (control is ReminderViewport)
                 control.Height = ScaleToMonitor(_drawerHeight[control.Name == "overdueExtra"]);

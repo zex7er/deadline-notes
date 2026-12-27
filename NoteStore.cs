@@ -281,17 +281,41 @@ internal sealed partial class NoteStore
     internal void Acknowledge(DueReminder shown, DateTimeOffset now)
     {
         var note = State.Notes.SingleOrDefault(item => item.Id == shown.Note.Id);
-        if (note is null || note.Deadline != shown.Note.Deadline) return;
+        if (note is null || AcknowledgedNote(note, shown, now) is not { } updated) return;
+        Commit(State with { Notes = State.Notes.Select(item => item.Id == note.Id ? updated : item).ToArray() },
+            acknowledging: true);
+    }
+
+    /// <summary>Acknowledges the displayed overdue cards in one write and leaves future deadlines untouched.</summary>
+    internal void AcknowledgeOverdue(DueReminder[] shown, DateTimeOffset now)
+    {
+        var requested = shown.ToDictionary(reminder => reminder.Note.Id);
+        var notes = (Note[])State.Notes.Clone();
+        var changed = false;
+        for (var index = 0; index < notes.Length; index++)
+        {
+            var note = notes[index];
+            if (note.Deadline is not { } deadline || deadline > now ||
+                !requested.TryGetValue(note.Id, out var reminder) ||
+                AcknowledgedNote(note, reminder, now) is not { } updated) continue;
+            notes[index] = updated;
+            changed = true;
+        }
+        if (changed) Commit(State with { Notes = notes }, acknowledging: true);
+    }
+
+    // Only the pending occurrences from the displayed card for the same deadline can be acknowledged.
+    private static Note? AcknowledgedNote(Note note, DueReminder shown, DateTimeOffset now)
+    {
+        if (note.Deadline != shown.Note.Deadline) return null;
         var custom = shown.Custom is { } early && early == note.Reminder && early <= now && note.Acknowledged is null;
         var hour = shown.Hour is { } last && last == note.HourReminder && last <= now && note.EffectiveHourAcknowledged is null;
-        if (!custom && !hour) return;
-        var acknowledged = note with
+        if (!custom && !hour) return null;
+        return note with
         {
             Acknowledged = custom ? now : note.Acknowledged,
             HourAcknowledged = hour ? now : note.HourAcknowledged
         };
-        Commit(State with { Notes = State.Notes.Select(item => item.Id == note.Id ? acknowledged : item).ToArray() },
-            acknowledging: true);
     }
 
     internal void Resize(double split)

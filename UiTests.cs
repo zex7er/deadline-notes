@@ -39,6 +39,7 @@ internal static class UiTests
                     throw new InvalidOperationException("The saved test note did not persist.");
                 TestReminderWindow(store.State.Notes[0]);
                 TestHourlyReminderWindow(directory);
+                TestAcknowledgeOverdue(directory);
                 await TestGroupedReminders(store.State.Notes[0]);
                 var retained = references.Count(reference => reference.IsAlive);
                 Console.WriteLine($"UI: {cycles} WebView2 cycles; retained editor windows: {retained}; managed bytes: {string.Join(", ", samples)}");
@@ -482,7 +483,7 @@ internal static class UiTests
         var hour = now.AddHours(2);
         store.Save(new NoteInput(null, "Проверка уведомления", "", "medium", hour.AddHours(1), now, [], 3, "hours"), now);
         var clock = now;
-        using var window = new ReminderWindow(pending => store.Acknowledge(pending, clock))
+        using var window = new ReminderWindow(pending => store.Acknowledge(pending, clock), pending => store.AcknowledgeOverdue(pending, clock))
         {
             ShowInTaskbar = false, Opacity = 0
         };
@@ -506,6 +507,50 @@ internal static class UiTests
         Console.WriteLine("One-hour reminder window: independent early and automatic acknowledgements passed.");
     }
 
+    // Confirm collapsed overdue cards together and reload the saved state to check the scope.
+    private static void TestAcknowledgeOverdue(string parent)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var folder = Path.Combine(parent, "overdue-window");
+        Directory.CreateDirectory(folder);
+        var notes = Enumerable.Range(0, 202).Select(index => new Note(
+            Guid.NewGuid(), $"Тест {index}", "", "medium", now.AddDays(-2),
+            index < 200 ? now.AddMinutes(-20) : now.AddMinutes(20), now.AddDays(-1), null, [], 1, "days")).ToArray();
+        var statePath = Path.Combine(folder, "notes.json");
+        File.WriteAllBytes(statePath, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            new NotesState(notes, [], 36, [], []), NoteStore.Json));
+        var store = new NoteStore(folder);
+        var all = store.Due(now);
+        store.AcknowledgeOverdue(all.Where(item => item.Note.Deadline > now).ToArray(), now);
+        if (all.Length != 202 || store.Due(now).Length != 202)
+            throw new InvalidOperationException("The bulk command accepted upcoming tasks.");
+
+        ReminderWindow? active = null;
+        using var window = new ReminderWindow(_ => throw new InvalidOperationException("Unexpected individual confirmation."), batch =>
+        {
+            if (batch.Length != 200) throw new InvalidOperationException("The bulk action missed collapsed cards.");
+            store.AcknowledgeOverdue(batch, now);
+            active!.ShowNotes(ReminderRow.For(store.Due(now), [], now));
+        }) { ShowInTaskbar = false, Opacity = 0 };
+        active = window;
+        window.ShowNotes(ReminderRow.For(all, [], now));
+        window.Show();
+        var button = (Button)window.Controls.Find("acknowledgeOverdue", true).Single();
+        if (button.Text != "Получить все" || window.Controls.Find("overdueExtra", true).Single().Visible)
+            throw new InvalidOperationException("Invalid bulk button or collapsed drawer.");
+        button.PerformClick();
+
+        var reloaded = new NoteStore(folder);
+        var upcoming = notes.Skip(200).Select(note => note.Id).ToHashSet();
+        if (reloaded.State.Notes.Count(note => note.Acknowledged == now && note.HourAcknowledged == now) != 200 ||
+            !upcoming.SetEquals(reloaded.Due(now).Select(item => item.Note.Id)) ||
+            window.Controls.Find("acknowledgeOverdue", true).Length != 0 ||
+            !window.Controls.Find("upcomingToggle", true).Single().Visible)
+            throw new InvalidOperationException("The bulk confirmation failed to persist or altered the upcoming group.");
+        window.Complete();
+        Console.WriteLine("Bulk acknowledgement: 200 overdue cards confirmed, 2 upcoming reminders preserved.");
+    }
+
     private static void TestReminderWindow(Note note)
     {
         var now = DateTimeOffset.UtcNow;
@@ -514,7 +559,7 @@ internal static class UiTests
             new(note with { Deadline = now.AddHours(1), GroupId = group.Id, Priority = "high" }, null, now),
             new(note with { Deadline = now.AddMinutes(-1), GroupId = null, Priority = "low" }, null, now.AddHours(-1))
         ], [group], now);
-        using var window = new ReminderWindow(_ => { }) { ShowInTaskbar = false, Opacity = 0 };
+        using var window = new ReminderWindow(_ => { }, _ => { }) { ShowInTaskbar = false, Opacity = 0 };
         window.ShowNotes(rows);
         window.Show();
         var header = window.Controls.Find("reminderHeader", true).Single();
@@ -596,7 +641,7 @@ internal static class UiTests
         {
             notes = notes.Where(item => item.Id != note.Note.Id).ToArray();
             active!.ShowNotes(ReminderRow.For(notes.Select(item => new DueReminder(item, now, null)), [], now));
-        }) { ShowInTaskbar = false, Opacity = 0 };
+        }, _ => throw new InvalidOperationException("Unexpected bulk confirmation.")) { ShowInTaskbar = false, Opacity = 0 };
         active = window;
         window.ShowNotes(ReminderRow.For(notes.Select(item => new DueReminder(item, now, null)), [], now));
         window.Show();
@@ -656,7 +701,7 @@ internal static class UiTests
     private static async Task RunLoad(NoteStore store, string directory, bool soak)
     {
         var now = DateTimeOffset.UtcNow;
-        using var reminders = new ReminderWindow(_ => {}) { ShowInTaskbar = false, Opacity = 0 };
+        using var reminders = new ReminderWindow(_ => { }, _ => { }) { ShowInTaskbar = false, Opacity = 0 };
         var rows = ReminderRow.For(Enumerable.Range(0, 100).Select(i => store.State.Notes[0] with
         {
             Id = Guid.NewGuid(), Title = $"Тест {i}", Deadline = now.AddMinutes(i - 50), Reminder = now.AddHours(-2)
