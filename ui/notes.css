@@ -226,3 +226,5 @@ html{scrollbar-color:#707070 #252525;scrollbar-width:thin}
 #notes-preview .np-trash-row span{min-width:0;overflow-wrap:anywhere}
 #notes-preview .np-trash-status{margin:0;padding:0 12px 10px;color:#f3b4c0}
 #notes-preview .np-trash-status:empty{display:none}
+#notes-preview .np-images .np-file-save{position:absolute;inset-block-start:5px;inset-inline-start:5px;background:#1a1a1a;border-radius:6px}
+#notes-preview .np-backup-warning{color:#f3b4c0;font-size:13px;margin:6px 0}

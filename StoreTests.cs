@@ -172,6 +172,7 @@ internal static class StoreTests
                 "trash stores only the most recent five notes, across restart");
             VerifyStaleImport(Path.Combine(folder, "stale-import"), input, now);
             VerifyDraftAndRecovery(Path.Combine(folder, "recovery"), input, now);
+            VerifyPartialSnapshots(Path.Combine(folder, "partial-snapshot"), input, now);
             VerifyHourlyReminders(Path.Combine(folder, "hourly"), now);
             VerifyAcknowledgementAtLimit(Path.Combine(folder, "limit"), now);
             return 0;
@@ -212,7 +213,12 @@ internal static class StoreTests
         var store = new NoteStore(folder);
         using var source = new MemoryStream("Test attachment"u8.ToArray());
         var attachment = store.ImportAsync("draft.txt", source).GetAwaiter().GetResult();
-        var draft = System.Text.Json.JsonSerializer.Serialize(new { title = "Черновик", files = new[] { attachment.Id } });
+        var draft = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            noteId = (Guid?)null, title = "Черновик", groupId = "", body = "", priority = "medium",
+            day = "", hour = "", minute = "", reminder = false, amount = "1", unit = "hours",
+            files = new[] { attachment.Id }
+        });
         store.WriteDraft(draft);
         store = new NoteStore(folder);
         store.CleanupDraftFiles();
@@ -221,7 +227,24 @@ internal static class StoreTests
             store.CleanupDraftFiles();
             Ensure(File.Exists(store.PathFor(attachment.Id)), "busy draft must not prevent startup or remove files");
         }
+        ExpectInvalidData(() => store.WriteDraft(null), "a draft that was locked cannot be deleted after unlocking");
+        ExpectInvalidData(() => store.WriteDraft(draft.Replace("medium", "high")), "a failed draft read stays latched after unlocking");
+        store = new NoteStore(folder);
         Ensure(store.ReadDraft() == draft && File.Exists(store.PathFor(attachment.Id)), "draft and its blob survive restart and cleanup");
+        var draftPath = Path.Combine(folder, "draft.json");
+        var changedDraft = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(draftPath))!.AsObject();
+        changedDraft["files"] = new System.Text.Json.Nodes.JsonArray();
+        File.WriteAllText(draftPath, changedDraft.ToJsonString());
+        new NoteStore(folder).CleanupDraftFiles();
+        Ensure(File.Exists(store.PathFor(attachment.Id)), "checksum guards a lost draft reference");
+        var partialDraft = System.Text.Json.JsonSerializer.Serialize(new { files = new[] { attachment.Id } });
+        File.WriteAllText(draftPath, partialDraft);
+        ExpectInvalidData(() => store.WriteDraft(draft), "write must detect a partially intact draft even without an earlier read");
+        store.CleanupDraftFiles();
+        Ensure(File.ReadAllText(draftPath) == partialDraft && File.Exists(store.PathFor(attachment.Id)),
+            "partial draft data and its attachment are kept");
+        File.WriteAllText(draftPath, draft);
+        store = new NoteStore(folder);
 
         var saved = store.Save(input with { Files = [attachment.Id] }, now);
         store.WriteDraft(null);
@@ -247,6 +270,13 @@ internal static class StoreTests
         store.CleanupDraftFiles();
         store.Save(input with { Id = saved.Id }, now);
         var path = store.PathFor(attachment.Id);
+        store.CleanupDraftFiles();
+        Ensure(File.Exists(path), "cleanup retains blobs referenced by the previous generation");
+        store.Resize(55);
+        store = new NoteStore(folder);
+        store.CleanupDraftFiles();
+        Ensure(File.Exists(path), "layout changes and restart do not age out the previous generation");
+        store.Save(input with { Id = saved.Id, Title = "Новое название" }, now);
         using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             store.CleanupDraftFiles();
@@ -262,6 +292,7 @@ internal static class StoreTests
             "missing primary is restored from backup");
         File.WriteAllText(primary, "{broken primary");
         File.WriteAllText(primary + ".bak", "{broken backup");
+        File.WriteAllText(primary + ".bak.prev", "{broken previous backup");
         try
         {
             _ = new NoteStore(folder);
@@ -270,6 +301,58 @@ internal static class StoreTests
         catch (InvalidDataException) { }
         Ensure(File.ReadAllText(primary) == "{broken primary" &&
             File.ReadAllText(primary + ".bak") == "{broken backup", "unrecoverable snapshots remain untouched");
+    }
+
+    // Verify that syntactically valid corruption cannot replace a known recovery generation or retire its blobs.
+    private static void VerifyPartialSnapshots(string folder, NoteInput input, DateTimeOffset now)
+    {
+        var store = new NoteStore(folder);
+        using var source = new MemoryStream("previous generation attachment"u8.ToArray());
+        var attachment = store.Import("protected.txt", source);
+        var first = store.Save(input with { Files = [attachment.Id] }, now);
+        var second = store.Save(input, now);
+        var primary = Path.Combine(folder, "notes.json");
+        var latest = primary + ".bak";
+        var previous = latest + ".prev";
+        var previousBytes = File.ReadAllBytes(previous);
+        var original = File.ReadAllBytes(primary);
+        File.Delete(primary);
+        using (File.Open(latest, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            try { _ = new NoteStore(folder); throw new Exception("Recovered from stale snapshot during temporary lock."); }
+            catch (IOException) { }
+            Ensure(!File.Exists(primary), "do not replace a locked latest generation by an older one");
+            var unsealed = System.Text.Json.Nodes.JsonNode.Parse(original)!.AsObject();
+            unsealed.Remove("_integrity");
+            File.WriteAllText(primary, unsealed.ToJsonString());
+            try { _ = new NoteStore(folder); throw new Exception("Unsealed primary bypassed the backup lock."); }
+            catch (IOException) { }
+            Ensure(File.ReadAllText(primary) == unsealed.ToJsonString(), "wait for the latest copy before choosing a generation");
+        }
+        File.WriteAllBytes(primary, original);
+        File.WriteAllText(previous, "{");
+        Ensure(new NoteStore(folder).BackupWarning, "damaged backup must produce a visible warning");
+        File.WriteAllBytes(previous, previousBytes);
+        var partial = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(primary))!.AsObject();
+        partial["notes"]!.AsArray().RemoveAt(1);
+        File.WriteAllText(primary, partial.ToJsonString());
+
+        store = new NoteStore(folder);
+        Ensure(store.RecoveredFromBackup && store.State.Notes.Select(note => note.Id).SequenceEqual([second.Id, first.Id]),
+            "checksum detects removed records even though the JSON has a valid shape");
+        Ensure(File.ReadAllBytes(previous).SequenceEqual(previousBytes), "recovery retains the previous generation unchanged");
+
+        partial.Remove("_integrity");
+        File.WriteAllText(primary, partial.ToJsonString());
+        partial["notes"] = new System.Text.Json.Nodes.JsonArray();
+        var incompleteBackup = partial.ToJsonString();
+        File.WriteAllText(latest, incompleteBackup);
+        store = new NoteStore(folder);
+        store.CleanupDraftFiles();
+        Ensure(store.RecoveredFromBackup && store.State.Notes.Single().Id == first.Id && File.Exists(store.PathFor(attachment.Id)),
+            "an older generation can restore the note and its blob");
+        Ensure(File.ReadAllText(latest) == incompleteBackup && File.ReadAllBytes(previous).SequenceEqual(previousBytes),
+            "unreadable latest backup and readable previous backup are preserved");
     }
 
     // Exercise both reminder schedules with a simulated clock and real JSON persistence.
@@ -346,10 +429,26 @@ internal static class StoreTests
         Ensure(bytes.Length == stateLimit, "fixture reaches the nominal storage limit");
         File.WriteAllBytes(Path.Combine(folder, "notes.json"), bytes);
         var store = new NoteStore(folder);
+        store.DeleteNote(notes[^1].Id);
+        store = new NoteStore(folder);
+        Ensure(store.State.Trash.Single().Note.Id == notes[^1].Id && store.State.Notes.Length == notes.Length - 1,
+            "moving a note to trash at the nominal size limit persists");
+        store.RestoreNote(notes[^1].Id);
         store.Acknowledge(store.Due(now).Single(reminder => reminder.Note.Id == notes[0].Id), now);
         store = new NoteStore(folder);
-        Ensure(store.State.Notes[0].Acknowledged == now && store.State.Notes[0].HourAcknowledged == now && store.Due(now).Length == notes.Length - 1,
+        var acknowledged = store.State.Notes.Single(note => note.Id == notes[0].Id);
+        Ensure(acknowledged.Acknowledged == now && acknowledged.HourAcknowledged == now && store.Due(now).Length == notes.Length - 1,
             "acknowledgement uses reserved space and persists across restart");
+        store.ChangeNotes(new([notes[1].Id, notes[2].Id], "delete", null, null));
+        Ensure(new NoteStore(folder).State.Trash.Length == 2, "batch moves to trash also use the reserved space");
+    }
+
+    // Assert a rejected operation without swallowing an unexpected error.
+    private static void ExpectInvalidData(Action operation, string description)
+    {
+        try { operation(); }
+        catch (InvalidDataException) { return; }
+        throw new InvalidOperationException(description);
     }
 
     private static void Ensure(bool condition, string description)

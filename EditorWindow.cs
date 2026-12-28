@@ -1,6 +1,4 @@
 using System.Text.Json;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -22,6 +20,8 @@ internal sealed class EditorWindow : Form
     private bool _closing, _canClose;
     internal event Action? CloseFailed;
     private int _imports;
+    private readonly PasteGesture _paste = new();
+    private readonly CancellationTokenSource _lifetime = new();
 
     // Closing must wait for the renderer to persist the latest edits, including file IDs.
     protected override async void OnFormClosing(FormClosingEventArgs e)
@@ -99,7 +99,19 @@ internal sealed class EditorWindow : Form
         Width = 1060;
         Height = 800;
         MinimumSize = new Size(480, 440);
+        // Accelerator events run before WebView2 processes the shortcut. Bind a paste to this single gesture.
+        _view.KeyDown += (_, key) =>
+        {
+            if ((key.Control && key.KeyCode == Keys.V) || (key.Shift && key.KeyCode == Keys.Insert))
+                _paste.Record(ClipboardSource.GetClipboardSequenceNumber(), Environment.TickCount64);
+        };
         Controls.Add(_view);
+        Disposed += (_, _) =>
+        {
+            if (_lifetime.IsCancellationRequested) return;
+            _lifetime.Cancel();
+            _lifetime.Dispose();
+        };
         Shown += async (_, _) => await LoadEditor();
     }
 
@@ -154,7 +166,7 @@ internal sealed class EditorWindow : Form
     }
 
     /// <summary>Serves only packaged interface assets and validated image attachments.</summary>
-    private void Resource(object? sender, CoreWebView2WebResourceRequestedEventArgs args)
+    private async void Resource(object? sender, CoreWebView2WebResourceRequestedEventArgs args)
     {
         var environment = _view.CoreWebView2.Environment;
         args.Response = environment.CreateWebResourceResponse(null, 403, "Forbidden", "Cache-Control: no-store");
@@ -178,58 +190,21 @@ internal sealed class EditorWindow : Form
                 if (attachment?.ImageType is not ("image/png" or "image/jpeg" or "image/gif" or "image/webp")
                     || attachment.Size > NoteStore.FileLimit) return;
                 var path = _store.PathFor(id);
-                using var input = File.OpenRead(path);
-                if (input.Length != attachment.Size || input.Length > NoteStore.FileLimit) return;
-                var thumbnail = uri.AbsolutePath.StartsWith("/thumbnail/", StringComparison.Ordinal);
-                var image = RenderPicture(input, attachment.ImageType, thumbnail ? 340 : 2600);
-                if (image is null && attachment.ImageType == "image/webp" && input.Length <= NoteStore.TransferLimit)
+                var deferral = args.GetDeferral();
+                try
                 {
-                    // The Windows GDI+ codecs may not decode WebP. WebView2 can display the validated raster directly.
-                    input.Position = 0;
-                    var bytes = new byte[(int)input.Length];
-                    input.ReadExactly(bytes);
-                    if (NoteStore.DetectImage(bytes) != attachment.ImageType) return;
-                    args.Response = environment.CreateWebResourceResponse(new MemoryStream(bytes, writable: false), 200, "OK",
-                        "Content-Type: image/webp\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store");
-                }
-                else if (image is not null)
+                    var small = uri.AbsolutePath.StartsWith("/thumbnail/", StringComparison.Ordinal);
+                    var image = await PicturePreview.Render(path, attachment, small ? 340 : 2600, _lifetime.Token);
+                    if (image is null) return;
+                    if (IsDisposed) { image.Dispose(); return; }
                     args.Response = environment.CreateWebResourceResponse(image, 200, "OK",
                         "Content-Type: image/png\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store");
+                }
+                finally { deferral.Complete(); }
             }
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-    }
-
-    /// <summary>Produces a bounded raster preview without retaining the source image or its file handle.</summary>
-    private static MemoryStream? RenderPicture(Stream input, string media, int maxEdge)
-    {
-        Span<byte> signature = stackalloc byte[16];
-        var length = input.ReadAtLeast(signature, signature.Length, false);
-        if (NoteStore.DetectImage(signature[..length]) != media) return null;
-        input.Position = 0;
-        try
-        {
-            using var original = Image.FromStream(input, useEmbeddedColorManagement: false);
-            if ((long)original.Width * original.Height > 40_000_000) return null;
-            var scale = Math.Min(1d, (double)maxEdge / Math.Max(original.Width, original.Height));
-            using var bitmap = new Bitmap(Math.Max(1, (int)Math.Round(original.Width * scale)),
-                Math.Max(1, (int)Math.Round(original.Height * scale)), PixelFormat.Format32bppPArgb);
-            using var graphics = Graphics.FromImage(bitmap);
-            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            graphics.DrawImage(original, 0, 0, bitmap.Width, bitmap.Height);
-            var preview = new MemoryStream();
-            try
-            {
-                bitmap.Save(preview, ImageFormat.Png);
-                preview.Position = 0;
-                return preview;
-            }
-            catch { preview.Dispose(); throw; }
-        }
-        catch (Exception exception) when (exception is ArgumentException or System.Runtime.InteropServices.ExternalException or OutOfMemoryException)
-        {
-            return null;
-        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OperationCanceledException
+            or InvalidOperationException or System.Runtime.InteropServices.COMException) { }
     }
 
     private async void Message(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
@@ -247,7 +222,8 @@ internal sealed class EditorWindow : Form
             var body = root.TryGetProperty("data", out var data) ? data : default;
             if (action == "pick")
             {
-                AfterWebMessage(ticket, async () => await Pick());
+                var remaining = body.GetInt32();
+                AfterWebMessage(ticket, async () => await Pick(remaining));
                 return;
             }
             if (action == "export")
@@ -278,16 +254,18 @@ internal sealed class EditorWindow : Form
                 "collapseGroup" => _store.CollapseGroup(body.Deserialize<GroupCollapse>(NoteStore.Json) ?? throw new InvalidDataException()),
                 "pinGroup" => _store.PinGroup(body.Deserialize<GroupPin>(NoteStore.Json) ?? throw new InvalidDataException()),
                 "resize" => SaveSplit(body.GetDouble()),
-                "attach" => await Attach(body),
-                "copyPicture" => CopyPicture(body.GetGuid()),
-                "copyRaster" => CopyRaster(body),
+                "dropFiles" => await ImportExternal(args, body.GetInt32(), null),
+                "skipPaste" => _paste.Take(Environment.TickCount64),
+                "pasteFiles" => await ImportExternal(args, body.GetInt32(), _paste.Take(Environment.TickCount64)),
+                "copyPicture" => await CopyPicture(body.GetGuid()),
                 _ => throw new InvalidDataException("Неизвестная команда.")
             };
             Respond(ticket, result, null);
         }
         catch (InvalidDataException error) { Respond(ticket, null, error.Message); }
         catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException
-            or InvalidOperationException or ArgumentException or FormatException or KeyNotFoundException)
+            or InvalidOperationException or ArgumentException or FormatException or KeyNotFoundException or OperationCanceledException
+            or System.Runtime.InteropServices.ExternalException or NotSupportedException or OutOfMemoryException)
         {
             Respond(ticket, null, "Операция не выполнена. Проверьте данные и доступ к локальному хранилищу.");
         }
@@ -368,10 +346,16 @@ internal sealed class EditorWindow : Form
 
     private sealed record PickResult(Attachment[] Files, string[] Errors);
 
-    private async Task<PickResult> Pick()
+    private async Task<PickResult> Pick(int remaining)
     {
         var paths = _testFilePicker is null ? PickFromWindows() : _testFilePicker();
-        if (paths is null) return new([], []);
+        return paths is null ? new([], []) : await ImportPaths(paths, remaining);
+    }
+
+    private async Task<PickResult> ImportPaths(string[] paths, int remaining)
+    {
+        if (paths.Length == 0 || paths.Length > remaining || remaining is < 1 or > 32)
+            throw new InvalidDataException("Проверьте количество вложений. Максимум 32 на задачу.");
         if (paths.Length > 10) throw new InvalidDataException("За раз можно выбрать до 10 файлов.");
         var results = new List<Attachment>();
         var errors = new List<string>();
@@ -380,11 +364,7 @@ internal sealed class EditorWindow : Form
             var name = Path.GetFileName(path);
             try
             {
-                using var input = await Task.Run(() =>
-                {
-                    WindowsAttachments.CheckLocal(path);
-                    return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                });
+                using var input = await Task.Run(() => LocalSource.Open(path));
                 results.Add(await _store.ImportAsync(name, input));
             }
             catch (InvalidDataException error) { errors.Add($"{name} · {error.Message}"); }
@@ -398,20 +378,33 @@ internal sealed class EditorWindow : Form
 
     private string[]? PickFromWindows()
     {
-        using var picker = new OpenFileDialog { Multiselect = true, CheckFileExists = true, DereferenceLinks = false };
+        using var picker = new OpenFileDialog { Multiselect = true, CheckFileExists = false, CheckPathExists = false, DereferenceLinks = false, AddToRecent = false };
         return picker.ShowDialog(this) == DialogResult.OK ? picker.FileNames : null;
     }
 
-    private async Task<Attachment> Attach(JsonElement item)
+    // Only Windows-backed file objects or an in-memory screenshot. No path strings or bytes from JavaScript.
+    private async Task<PickResult> ImportExternal(CoreWebView2WebMessageReceivedEventArgs args, int remaining, uint? sequence)
     {
-        var base64 = item.GetProperty("base64").GetString() ?? throw new InvalidDataException();
-        if (base64.Length > NoteStore.TransferLimit / 3 * 4) throw new InvalidDataException("Вставляемый файл больше 12 МБ.");
+        if (_imports != 0 || _dialogPending || remaining is < 1 or > 32) throw new InvalidDataException("Импорт недоступен.");
         _imports++;
         try
         {
-            var payload = await Task.Run(() => Convert.FromBase64String(base64));
-            using var input = new MemoryStream(payload, writable: false);
-            return await _store.ImportAsync(item.GetProperty("name").GetString() ?? "Вложение", input);
+            if (sequence is null)
+            {
+                var files = args.AdditionalObjects;
+                if (files is null || files.Count is < 1 or > 10) throw new InvalidDataException(LocalSource.Refusal);
+                var paths = files.Select(item => item is CoreWebView2File file && !string.IsNullOrEmpty(file.Path)
+                    ? file.Path : throw new InvalidDataException(LocalSource.Refusal)).ToArray();
+                return await ImportPaths(paths, remaining);
+            }
+            ClipboardSource.RequireUnchanged(sequence.Value);
+            var names = ClipboardSource.Paths();
+            ClipboardSource.RequireUnchanged(sequence.Value);
+            if (names.Length > 0) return await ImportPaths(names, remaining);
+            using var bitmap = ClipboardSource.Snapshot(Handle);
+            ClipboardSource.RequireUnchanged(sequence.Value);
+            using var input = await Task.Run(() => ClipboardSource.Encode(bitmap));
+            return new([await _store.ImportAsync("Скриншот.png", input)], []);
         }
         finally { _imports--; }
     }
@@ -441,28 +434,12 @@ internal sealed class EditorWindow : Form
         return WindowsAttachments.Open(path, Handle, _testAttachments?.Open);
     }
 
-    private bool CopyPicture(Guid id)
+    private async Task<bool> CopyPicture(Guid id)
     {
         var file = FindAttachment(id);
         if (file.ImageType is null) throw new InvalidDataException("Прикреплённый файл не является изображением.");
-        using var input = File.OpenRead(_store.PathFor(id));
-        if (input.Length != file.Size || input.Length > NoteStore.FileLimit)
-            throw new InvalidDataException("Не удалось прочитать оригинал изображения.");
-        using var rendered = RenderPicture(input, file.ImageType, 4096);
-        if (rendered is null) return false;
-        SetClipboardImage(rendered);
-        return true;
-    }
-
-    private bool CopyRaster(JsonElement item)
-    {
-        var file = FindAttachment(item.GetProperty("id").GetGuid());
-        if (file.ImageType is null) throw new InvalidDataException("Прикреплённый файл не является изображением.");
-        var base64 = item.GetProperty("base64").GetString() ?? throw new InvalidDataException();
-        if (base64.Length > NoteStore.TransferLimit / 3 * 4) throw new InvalidDataException("Изображение слишком велико для копирования.");
-        using var bytes = new MemoryStream(Convert.FromBase64String(base64), writable: false);
-        using var rendered = RenderPicture(bytes, "image/png", 2600);
-        if (rendered is null) throw new InvalidDataException("Не удалось подготовить изображение.");
+        using var rendered = await PicturePreview.Render(_store.PathFor(id), file, 4096, _lifetime.Token);
+        if (rendered is null || IsDisposed) throw new InvalidDataException("Изображение недоступно для копирования. Сохраните оригинал.");
         SetClipboardImage(rendered);
         return true;
     }
@@ -487,6 +464,6 @@ internal sealed class EditorWindow : Form
 
     private void Respond(int ticket, object? result, string? error)
     {
-        if (!IsDisposed) _view.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { ticket, result, error }, NoteStore.Json));
+        if (!IsDisposed) _view.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { ticket, result, error, backupWarning = _store.BackupWarning }, NoteStore.Json));
     }
 }

@@ -48,18 +48,23 @@ internal sealed partial class NoteStore
     internal const int TransferLimit = 12 * 1024 * 1024;
     internal const long FileLimit = 64L * 1024 * 1024;
     private const int StateLimit = 32 * 1024 * 1024;
-    // At most 4,000 active notes can add up to two acknowledgement timestamps each.
+    // Reserve room for acknowledgements, recycle-bin metadata and attachment cleanup at the editing limit.
     private const int RecoveryLimit = StateLimit + 1024 * 1024;
     private static readonly Regex UnsafeNameCharacters = new(@"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", RegexOptions.Compiled);
     private readonly string _statePath;
     private readonly string _fileDirectory;
     private readonly string _backupPath;
+    private readonly string _previousBackupPath;
     private readonly string _draftPath;
     private readonly HashSet<Guid> _importsInProgress = [];
     private HashSet<Guid> _backupFiles = [];
+    private HashSet<Guid> _previousBackupFiles = [];
+    private bool _hasBackup;
+    private bool _backupHasFiles;
     private bool _backupReferencesUnknown;
     private int _stateBytes;
     internal NotesState State { get; private set; }
+    internal bool BackupWarning => _backupReferencesUnknown || (_stateBytes > 0 && !BackupIsCurrent);
     internal bool RecoveredFromBackup { get; }
     internal bool BackupIsCurrent { get; private set; }
 
@@ -68,27 +73,41 @@ internal sealed partial class NoteStore
         Directory.CreateDirectory(directory);
         _statePath = Path.Combine(directory, "notes.json");
         _backupPath = _statePath + ".bak";
+        _previousBackupPath = _backupPath + ".prev";
         _draftPath = Path.Combine(directory, "draft.json");
         _fileDirectory = Path.Combine(directory, "files");
         Directory.CreateDirectory(_fileDirectory);
         var primary = ReadSnapshot(_statePath, out var damagedPrimary);
-        Snapshot? backup = null;
-        var damagedBackup = false;
-        try { backup = ReadSnapshot(_backupPath, out damagedBackup, primary); }
-        catch (Exception error) when (primary is not null && error is IOException or UnauthorizedAccessException)
+        var backup = ReadBackup(_backupPath, primary);
+        var previousBackup = ReadBackup(_previousBackupPath, backup ?? primary);
+        if (backup is { HasChecksum: false } && previousBackup?.HasChecksum == true)
         {
+            // The newer generation cannot legitimately predate its own checksummed predecessor.
+            backup = null;
             _backupReferencesUnknown = true;
         }
-        if (backup is { } saved)
-            _backupFiles = ReferencedFiles(saved.State);
+        _hasBackup = backup is not null;
+        if (backup is not null)
+        {
+            _backupFiles = ReferencedFiles(backup.State);
+            _backupHasFiles = HasBackupFiles(backup.State);
+        }
+        if (previousBackup is not null) _previousBackupFiles = ReferencedFiles(previousBackup.State);
+        if (primary is { HasChecksum: false } && (backup?.HasChecksum == true || previousBackup?.HasChecksum == true))
+        {
+            // Once a checksummed generation exists, a current snapshot without its integrity field is suspect.
+            damagedPrimary = true;
+            primary = null;
+        }
         if (primary is { } current)
         {
-            (State, _stateBytes) = (current.State, current.Bytes.Length);
-            BackupIsCurrent = ReferenceEquals(backup, current) &&
-                HasBackupFiles(current.State);
-            if (!BackupIsCurrent) WriteBackup(current.Bytes, State);
+            (State, _stateBytes) = (current.State, current.PayloadLength);
+            BackupIsCurrent = ReferenceEquals(backup, current) && _backupHasFiles;
+            // Keep a differing backup intact at startup. The next edit can rotate it safely.
+            if (!_hasBackup) WriteBackup(current.Bytes, State, rotate: false);
         }
-        else if (backup is { } recovery && HasBackupFiles(recovery.State))
+        else if (new[] { backup, previousBackup }.FirstOrDefault(candidate =>
+            candidate is not null && HasBackupFiles(candidate.State)) is { } recovery)
         {
             var preserved = damagedPrimary
                 ? Path.Combine(directory, $"notes.corrupt-{Guid.NewGuid():N}.json")
@@ -98,14 +117,16 @@ internal sealed partial class NoteStore
             var recovered = recovery.State with { PreserveImports = true, PendingCleanup = null };
             var restored = JsonSerializer.SerializeToUtf8Bytes(recovered, Json);
             if (restored.Length > RecoveryLimit) throw new InvalidDataException("Слишком большой объём восстановленных данных.");
-            WriteAtomically(_statePath, restored, preserved);
+            var sealedSnapshot = EncodeSnapshot(restored);
+            WriteAtomically(_statePath, sealedSnapshot, preserved);
             (State, _stateBytes) = (recovered, restored.Length);
             RecoveredFromBackup = true;
-            WriteBackup(restored, recovered);
+            if (ReferenceEquals(recovery, backup) || !_hasBackup)
+                WriteBackup(sealedSnapshot, recovered, rotate: false);
         }
         else
         {
-            if (damagedPrimary || damagedBackup || backup is not null)
+            if (damagedPrimary || _backupReferencesUnknown || backup is not null || previousBackup is not null)
                 throw new InvalidDataException("Нет пригодной резервной копии хранилища.");
             State = new([], [], 36, [], []);
         }
@@ -157,7 +178,8 @@ internal sealed partial class NoteStore
         var removed = ids.ToHashSet();
         var now = DateTimeOffset.UtcNow;
         var trash = ids.Reverse().Select(id => new DeletedNote(index[id], now)).Concat(State.Trash).Take(5).ToArray();
-        Commit(State with { Notes = State.Notes.Where(note => !removed.Contains(note.Id)).ToArray(), Trash = trash });
+        Commit(State with { Notes = State.Notes.Where(note => !removed.Contains(note.Id)).ToArray(), Trash = trash },
+            useReserve: true);
     }
 
     internal Note RestoreNote(Guid id)
@@ -238,14 +260,16 @@ internal sealed partial class NoteStore
     internal bool CollapseGroup(GroupCollapse input)
     {
         if (!State.Groups.Any(group => group.Id == input.Id)) throw new InvalidDataException("Группа больше не существует.");
-        Commit(State with { Groups = State.Groups.Select(group => group.Id == input.Id ? group with { Collapsed = input.Collapsed } : group).ToArray() });
+        Commit(State with { Groups = State.Groups.Select(group => group.Id == input.Id ? group with { Collapsed = input.Collapsed } : group).ToArray() },
+            rotateBackup: false);
         return input.Collapsed;
     }
 
     internal bool PinGroup(GroupPin input)
     {
         if (!State.Groups.Any(group => group.Id == input.Id)) throw new InvalidDataException("Группа больше не существует.");
-        Commit(State with { Groups = State.Groups.Select(group => group.Id == input.Id ? group with { Pinned = input.Pinned } : group).ToArray() });
+        Commit(State with { Groups = State.Groups.Select(group => group.Id == input.Id ? group with { Pinned = input.Pinned } : group).ToArray() },
+            rotateBackup: false);
         return input.Pinned;
     }
 
@@ -283,7 +307,7 @@ internal sealed partial class NoteStore
         var note = State.Notes.SingleOrDefault(item => item.Id == shown.Note.Id);
         if (note is null || AcknowledgedNote(note, shown, now) is not { } updated) return;
         Commit(State with { Notes = State.Notes.Select(item => item.Id == note.Id ? updated : item).ToArray() },
-            acknowledging: true);
+            useReserve: true, rotateBackup: false);
     }
 
     /// <summary>Acknowledges the displayed overdue cards in one write and leaves future deadlines untouched.</summary>
@@ -301,7 +325,7 @@ internal sealed partial class NoteStore
             notes[index] = updated;
             changed = true;
         }
-        if (changed) Commit(State with { Notes = notes }, acknowledging: true);
+        if (changed) Commit(State with { Notes = notes }, useReserve: true, rotateBackup: false);
     }
 
     // Only the pending occurrences from the displayed card for the same deadline can be acknowledged.
@@ -321,7 +345,7 @@ internal sealed partial class NoteStore
     internal void Resize(double split)
     {
         if (!double.IsFinite(split) || split is < 1 or > 99 || Math.Abs(State.Split - split) < 0.05) return;
-        Commit(State with { Split = split });
+        Commit(State with { Split = split }, rotateBackup: false);
     }
 
     /// <summary>Stores an attachment under a generated identifier, independently of the display name.</summary>
@@ -384,7 +408,7 @@ internal sealed partial class NoteStore
 
     private Attachment RegisterImport(Attachment attachment)
     {
-        try { Commit(State with { Attachments = [.. State.Attachments, attachment] }); }
+        try { Commit(State with { Attachments = [.. State.Attachments, attachment] }, rotateBackup: false); }
         catch
         {
             TryDelete(PathFor(attachment.Id));
@@ -395,6 +419,7 @@ internal sealed partial class NoteStore
 
     internal void CleanupDraftFiles()
     {
+        if (_backupReferencesUnknown) return;
         var referenced = ReferencedFiles(State);
         try
         {
@@ -410,9 +435,11 @@ internal sealed partial class NoteStore
         var pending = (State.PendingCleanup ?? []).Concat(retired)
             .Where(id => id != Guid.Empty && !referenced.Contains(id)).ToHashSet();
         if (keep.Length != State.Attachments.Length || State.PreserveImports)
-            Commit(State with { Attachments = keep, PendingCleanup = pending.Count == 0 ? null : pending.ToArray(), PreserveImports = false });
+            Commit(State with { Attachments = keep, PendingCleanup = pending.Count == 0 ? null : pending.ToArray(), PreserveImports = false },
+                useReserve: true, rotateBackup: false);
         if (_backupReferencesUnknown) return;
         referenced.UnionWith(_backupFiles);
+        referenced.UnionWith(_previousBackupFiles);
         referenced.UnionWith(_importsInProgress);
         foreach (var id in pending.ToArray())
         {
@@ -427,7 +454,8 @@ internal sealed partial class NoteStore
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         }
         if (pending.Count != (State.PendingCleanup?.Length ?? 0))
-            Commit(State with { PendingCleanup = pending.Count == 0 ? null : pending.ToArray() });
+            Commit(State with { PendingCleanup = pending.Count == 0 ? null : pending.ToArray() },
+                useReserve: true, rotateBackup: false);
     }
 
     internal string PathFor(Guid id) => Path.Combine(_fileDirectory, id.ToString("N") + ".bin");
@@ -441,14 +469,17 @@ internal sealed partial class NoteStore
         return null;
     }
 
-    private void Commit(NotesState next, bool acknowledging = false)
+    // Refresh the current copy after maintenance and rotate the previous generation on user-data edits.
+    private void Commit(NotesState next, bool useReserve = false, bool rotateBackup = true)
     {
         var encoded = JsonSerializer.SerializeToUtf8Bytes(next, Json);
-        var limit = acknowledging ? RecoveryLimit : Math.Max(StateLimit, _stateBytes);
+        var limit = useReserve ? RecoveryLimit : Math.Max(StateLimit, _stateBytes);
         if (encoded.Length > limit) throw new InvalidDataException("Достигнут предел размера заметок.");
-        WriteAtomically(_statePath, encoded);
+        var snapshot = EncodeSnapshot(encoded);
+        WriteAtomically(_statePath, snapshot);
         State = next;
         _stateBytes = encoded.Length;
-        WriteBackup(encoded, next);
+        if (rotateBackup || BackupIsCurrent || !_hasBackup) WriteBackup(snapshot, next, rotateBackup);
+        else BackupIsCurrent = false;
     }
 }

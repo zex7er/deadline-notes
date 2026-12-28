@@ -31,7 +31,7 @@ const selectVisible = root.querySelector(".np-select-visible");
 const selectedNotes = new Set();
 const noteDragType = "application/x-deadline-notes";
 const bridge = window.chrome?.webview;
-const limits = { file: 12 * 1024 * 1024, count: 32 };
+const limits = { count: 32 };
 const requests = new Map();
 const files = new Map();
 const labels = { low: "Низкий", medium: "Средний", high: "Высокий" };
@@ -70,7 +70,7 @@ let preferredSplit = 36;
 let split = 36;
 let drag = null;
 
-function request(action, data = null) {
+function request(action, data = null, objects = null) {
   if (!bridge) return Promise.reject(new Error("Откройте приложение DeadlineNotes.exe."));
   return new Promise((resolve, reject) => {
     const id = ++ticket;
@@ -79,7 +79,11 @@ function request(action, data = null) {
       reject(new Error("Приложение не ответило на команду."));
     }, 120_000);
     requests.set(id, { resolve, reject, timeout });
-    try { bridge.postMessage({ ticket: id, action, data }); }
+    try {
+      const message = { ticket: id, action, data };
+      if (objects) bridge.postMessageWithAdditionalObjects(message, objects);
+      else bridge.postMessage(message);
+    }
     catch (error) {
       clearTimeout(timeout);
       requests.delete(id);
@@ -92,6 +96,7 @@ function accept(event) {
   const message = event.data;
   const pending = requests.get(message?.ticket);
   if (!pending) return;
+  root.querySelector(".np-backup-warning").hidden = !message.backupWarning;
   requests.delete(message.ticket);
   clearTimeout(pending.timeout);
   if (message.error) pending.reject(new Error(message.error));
@@ -921,20 +926,7 @@ function viewAction(selector, action) {
 viewAction(".np-view-export", async file => await request("export", file.id) ? "Файл сохранён" : "");
 viewAction(".np-view-system", async file => { await request("openFile", file.id); });
 viewAction(".np-view-copy", async file => {
-  if (!await request("copyPicture", file.id)) {
-    if (viewedFile !== file || !viewImage.naturalWidth) return "";
-    const canvas = document.createElement("canvas");
-    const scale = Math.min(1, 2000 / Math.max(viewImage.naturalWidth, viewImage.naturalHeight));
-    canvas.width = Math.max(1, Math.round(viewImage.naturalWidth * scale));
-    canvas.height = Math.max(1, Math.round(viewImage.naturalHeight * scale));
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("Не удалось подготовить изображение.");
-    context.drawImage(viewImage, 0, 0, canvas.width, canvas.height);
-    try {
-      const base64 = canvas.toDataURL("image/png").split(",")[1];
-      await request("copyRaster", { id: file.id, base64 });
-    } finally { canvas.width = canvas.height = 0; }
-  }
+  await request("copyPicture", file.id);
   return "Изображение скопировано";
 });
 const viewObserver = new ResizeObserver(() => {
@@ -983,7 +975,7 @@ function renderFiles() {
       renderFiles();
     });
     row.append(action, remove);
-    if (!previewable) {
+    {
       const saveCopy = button("↓", "np-file-save");
       saveCopy.setAttribute("aria-label", "Сохранить копию " + file.name);
       saveCopy.addEventListener("click", () => request("export", id).then(saved => { if (saved) show("Файл сохранён"); }).catch(report));
@@ -1004,36 +996,21 @@ function appendFiles(attachments, expectedRevision) {
   renderFiles();
 }
 
-async function attachFiles(list) {
+async function importFiles(action, objects = null) {
   if (!ready || busy) return;
   busy = true;
   const snapshot = revision;
   try {
-    if (list.length > limits.count - draftFiles.length) throw new Error("На одну задачу можно добавить до 32 вложений.");
-    if (list.some(file => file.size > limits.file)) throw new Error("При перетаскивании или вставке доступно до 12 МБ на файл. Для большого файла используйте кнопку прикрепления.");
-    for (const file of list) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const blocks = [];
-      for (let offset = 0; offset < bytes.length; offset += 16384) {
-        blocks.push(String.fromCharCode(...bytes.subarray(offset, offset + 16384)));
-      }
-      appendFiles([await request("attach", { name: file.name || "Скриншот", base64: btoa(blocks.join("")) })], snapshot);
-    }
-    show();
+    const remaining = limits.count - draftFiles.length;
+    if (!remaining || objects?.length > remaining) throw new Error("На одну задачу можно добавить до 32 вложений.");
+    const picked = await request(action, remaining, objects);
+    appendFiles(picked.files, snapshot);
+    show(picked.errors.join("\n"));
   } catch (error) { report(error); }
   finally { busy = false; syncSelection(); }
 }
 
-root.querySelector(".np-file").addEventListener("click", async () => {
-  if (!ready || busy) return;
-  busy = true;
-  try {
-    const picked = await request("pick");
-    appendFiles(picked.files, revision);
-    show(picked.errors.length ? picked.errors.join("\n") : draftFiles.length === limits.count ? "Достигнут предел числа вложений в задаче." : "");
-  } catch (error) { report(error); }
-  finally { busy = false; syncSelection(); }
-});
+root.querySelector(".np-file").addEventListener("click", () => void importFiles("pick"));
 root.querySelector(".np-add").addEventListener("click", () => openNote(null));
 viewer.querySelector(".np-view-close").addEventListener("click", () => viewer.close());
 viewer.addEventListener("close", () => {
@@ -1048,7 +1025,7 @@ viewer.addEventListener("close", () => {
   viewer.querySelector('[data-zoom="fit"]').textContent = "100%";
 });
 viewImage.addEventListener("error", () => {
-  if (viewer.open) { viewer.close(); show("Не удалось открыть изображение."); }
+  if (viewer.open) viewStatus.textContent = "Предпросмотр недоступен. Можно сохранить оригинал.";
 });
 
 const dropZone = root.querySelector(".np-rich-wrap");
@@ -1069,14 +1046,24 @@ dropZone.addEventListener("drop", event => {
   if (!list.length) return;
   event.preventDefault();
   event.stopPropagation();
-  void attachFiles(list);
+  void importFiles("dropFiles", list);
 }, true);
-dropZone.addEventListener("paste", event => {
-  const list = Array.from(event.clipboardData?.files || []);
-  if (!list.length) return;
+document.addEventListener("paste", event => {
+  if (!event.isTrusted) return;
+  const hasAttachment = event.clipboardData?.types.includes("Files");
+  const inEditor = dropZone.contains(event.target);
+  if (!hasAttachment || !inEditor || !ready || busy || draftFiles.length >= limits.count) {
+    void request("skipPaste").catch(() => {});
+    if (hasAttachment) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (inEditor) show("Сейчас нельзя добавить вложение. Проверьте лимит файлов и повторите вставку.");
+    }
+    return;
+  }
   event.preventDefault();
   event.stopPropagation();
-  void attachFiles(list);
+  void importFiles("pasteFiles");
 }, true);
 
 form.addEventListener("input", () => { markDirty(); updateReminder(); });
@@ -1206,10 +1193,11 @@ request("read").then(async state => {
     if (storedDraft) restoreDraft(storedDraft);
     else select(notes[0] ?? null);
   } catch (error) {
-    select(notes[0] ?? null);
-    show("Не удалось восстановить черновик. " + error.message);
-  } finally {
-    ready = true;
-    form.inert = false;
+    root.inert = true;
+    form.inert = true;
+    listStatus("Редактирование остановлено. Проверьте доступ к черновику, выберите «Выход» в трее и запустите программу заново. " + error.message);
+    return;
   }
+  ready = true;
+  form.inert = false;
 }).catch(report);

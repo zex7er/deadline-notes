@@ -41,6 +41,7 @@ internal static class UiTests
                 TestHourlyReminderWindow(directory);
                 TestAcknowledgeOverdue(directory);
                 await TestGroupedReminders(store.State.Notes[0]);
+                await TestReminderVirtualization(store.State.Notes[0]);
                 var retained = references.Count(reference => reference.IsAlive);
                 Console.WriteLine($"UI: {cycles} WebView2 cycles; retained editor windows: {retained}; managed bytes: {string.Join(", ", samples)}");
                 if (retained > 2 || samples[^1] - baseline > 2_000_000)
@@ -78,7 +79,7 @@ internal static class UiTests
             File.WriteAllText(documentPath, "Контрольное вложение");
         }
         using var editor = new EditorWindow(store, directory, () => { },
-            write ? () => [imagePath, documentPath, Path.Combine(directory, "missing-file.txt")] : null,
+            write ? () => [imagePath, Path.Combine(directory, "missing-file.txt"), @"\\deadline-notes-test.invalid\share\remote.txt"] : null,
             write ? new AttachmentUiTestHooks(path => handedToWindows = path, () => exportPath, bitmap => copiedImage = bitmap.Size) : null)
         {
             ShowInTaskbar = false, Opacity = 0,
@@ -97,8 +98,16 @@ internal static class UiTests
             await browser.ExecuteScriptAsync("window.confirm = () => true;");
             await browser.ExecuteScriptAsync("document.querySelector('.np-file').click()");
             await WaitForUi(browser,
-                "document.querySelector('.np-thumb img')?.naturalWidth > 0 && document.querySelector('.np-images .np-attachment').offsetWidth === 112 && document.querySelector('.np-thumb img').offsetHeight === 62 && document.querySelector('.np-feedback').textContent.includes('missing-file.txt')",
+                """
+                document.querySelector('.np-thumb img')?.naturalWidth > 0 &&
+                document.querySelector('.np-images .np-attachment').offsetWidth === 112 &&
+                document.querySelector('.np-thumb img').offsetHeight === 62 &&
+                document.querySelector('.np-feedback').textContent.includes('missing-file.txt') &&
+                document.querySelector('.np-feedback').textContent.includes('remote.txt · Выберите локальный файл') &&
+                document.querySelectorAll('.np-attachment').length === 1
+                """,
                 "file-picker response, partial failure and thumbnail");
+            await TestLocalDrop(browser, documentPath);
             await browser.ExecuteScriptAsync("document.querySelector('.np-thumb').click()");
             await WaitForUi(browser, "document.querySelector('.np-viewer').open && document.querySelector('.np-viewer img').naturalWidth > 0",
                 "internal picture viewer");
@@ -668,16 +677,18 @@ internal static class UiTests
         var expandedHeight = window.Height;
         var extra = (ReminderViewport)Find("upcomingExtra");
         var card = extra.Content.Controls[0];
-        if (extra.Content.Controls.Count != 4 || extra.ScrollRange <= 0 ||
+        if (extra.Content.Controls.Count != 3 || extra.ScrollRange <= 0 ||
             Math.Abs(extra.Height - card.Height * 1.5) > 2 || expandedHeight - collapsedHeight > extra.Height + 2 ||
-            !extra.Controls.Find("noteTitle", true).Select(label => label.Text).SequenceEqual(["В срок 1", "В срок 4", "В срок 0", "В срок 2"]) ||
+            !extra.Content.Controls.Cast<ReminderCard>().OrderBy(row => row.Top)
+                .Select(row => row.Controls.Find("noteTitle", true).Single().Text).SequenceEqual(["В срок 1", "В срок 4", "В срок 0"]) ||
             !ReferenceEquals(lead, window.Controls.Find("reminderRow", true).First()))
             throw new InvalidOperationException("The upcoming drawer is not sorted and bounded to 1.5 cards.");
         extra.ScrollTo(card.Height);
-        if (extra.Offset <= 0 || extra.Content.Top != -extra.Offset) throw new InvalidOperationException("Drawer failed to scroll.");
+        if (extra.Offset <= 0 || card.Top != -extra.Offset || extra.Content.Height != extra.Height)
+            throw new InvalidOperationException("Drawer failed to scroll inside its fixed-size content panel.");
         ((Button)Find("overdueToggle")).PerformClick();
         await Task.Delay(260);
-        if (((ReminderViewport)Find("overdueExtra")).Content.Controls.Count != 4 || !window.TopMost)
+        if (((ReminderViewport)Find("overdueExtra")).Content.Controls.Count != 3 || !window.TopMost)
             throw new InvalidOperationException("The two drawers are not independent.");
         var firstUpcoming = window.Controls.Find("reminderRow", true).Cast<TableLayoutPanel>()
             .First(row => row.Controls.Find("noteTitle", true).Single().Text == "В срок 3");
@@ -697,6 +708,91 @@ internal static class UiTests
         Console.WriteLine("Grouped reminders: 5+5, priority and due-date order, independent scrolling drawers, and acknowledgement passed.");
     }
 
+    // Exercise the 3,999-row drawer through large scroll jumps and verify reused buttons confirm the current row.
+    private static async Task TestReminderVirtualization(Note template)
+    {
+        const int count = 4000;
+        var now = DateTimeOffset.UtcNow;
+        var rows = ReminderRow.For(Enumerable.Range(0, count).Select(index => new DueReminder(template with
+        {
+            Id = Guid.NewGuid(), Title = $"Тест {index}", Priority = "medium", Deadline = now.AddMinutes(index - count)
+        }, now, null)), [], now);
+        DueReminder? confirmed = null;
+        int bulkCount = 0;
+        using var window = new ReminderWindow(reminder => confirmed = reminder, batch => bulkCount = batch.Length)
+        {
+            ShowInTaskbar = false, Opacity = 0
+        };
+        window.ShowNotes(rows);
+        window.Show();
+        ReminderViewport Drawer() => (ReminderViewport)window.Controls.Find("overdueExtra", true).Single();
+        Button Toggle() => (Button)window.Controls.Find("overdueToggle", true).Single();
+        if (Drawer().Content.Controls.Count != 0)
+            throw new InvalidOperationException("A collapsed drawer materialized cards.");
+
+        Toggle().PerformClick();
+        await Task.Delay(260);
+        var drawer = Drawer();
+        var first = (ReminderCard)drawer.Content.Controls[0];
+        var stride = first.Height + first.Margin.Bottom;
+        if (drawer.ScrollRange + drawer.Height != (count - 1) * stride || drawer.Content.Height != drawer.Height)
+            throw new InvalidOperationException("The virtual scroll extent does not cover the full reminder group.");
+
+        var cards = drawer.Content.Controls.OfType<ReminderCard>().ToHashSet();
+        foreach (var offset in new[] { stride / 2, 1500 * stride, 2900 * stride + stride / 2, drawer.ScrollRange })
+        {
+            drawer.ScrollTo(offset);
+            cards.UnionWith(drawer.Content.Controls.OfType<ReminderCard>());
+            if (drawer.Offset != offset || cards.Count > 5)
+                throw new InvalidOperationException("Scrolling exceeded the visible card and buffer bound.");
+        }
+
+        window.ShowNotes(rows);
+        drawer = Drawer();
+        if (drawer.Offset != drawer.ScrollRange || drawer.Content.Controls.Count > 5)
+            throw new InvalidOperationException("Refreshing an open drawer lost the scroll position or exceeded the card bound.");
+        drawer.ScrollTo(0);
+        drawer.ScrollTo(drawer.ScrollRange);
+        var last = drawer.Content.Controls.OfType<ReminderCard>().Single(card => card.Visible && card.TabIndex == count - 2);
+        if (last.Controls.Find("noteTitle", true).Single().Text != $"Тест {count - 1}")
+            throw new InvalidOperationException("The end of the drawer did not show the last sorted reminder.");
+        ((Button)last.GetControlFromPosition(1, 0)!).PerformClick();
+        ((Button)window.Controls.Find("acknowledgeOverdue", true).Single()).PerformClick();
+        if (confirmed?.Note.Id != rows[^1].Note.Id || bulkCount != count)
+            throw new InvalidOperationException("A recycled button confirmed the wrong reminder or the bulk action omitted virtual rows.");
+
+        Toggle().PerformClick();
+        await Task.Delay(260);
+        Toggle().PerformClick();
+        await Task.Delay(260);
+        if (drawer.Offset != drawer.ScrollRange || drawer.Content.Controls.Count > 5)
+            throw new InvalidOperationException("Reopening the drawer lost the scroll position or exceeded the card bound.");
+        window.Complete();
+        Console.WriteLine("Virtual reminders: 3,999 drawer rows, at most 5 native cards, restored scroll and confirmation passed.");
+    }
+
+    // Use a real path-backed DOM File without touching the user's desktop or clipboard.
+    private static async Task TestLocalDrop(CoreWebView2 browser, string path)
+    {
+        await browser.ExecuteScriptAsync("window.testFile = document.createElement('input'); testFile.type='file'; testFile.hidden=true; document.body.append(testFile);");
+        var node = await browser.CallDevToolsProtocolMethodAsync("Runtime.evaluate", """{"expression":"window.testFile"}""");
+        using var result = System.Text.Json.JsonDocument.Parse(node);
+        var objectId = result.RootElement.GetProperty("result").GetProperty("objectId").GetString();
+        await browser.CallDevToolsProtocolMethodAsync("DOM.setFileInputFiles",
+            System.Text.Json.JsonSerializer.Serialize(new { objectId, files = new[] { path } }));
+        await browser.ExecuteScriptAsync("""
+            (() => {
+              const data = new DataTransfer();
+              data.items.add(testFile.files[0]);
+              document.querySelector('.np-rich-wrap').dispatchEvent(new DragEvent('drop', {bubbles:true,cancelable:true,dataTransfer:data}));
+              testFile.remove();
+              delete window.testFile;
+            })()
+            """);
+        await WaitForUi(browser, "document.querySelector('.np-files .np-file')?.textContent === 'test-document.txt'", "path-backed file drop");
+        Console.WriteLine("WebView2: path-backed local document drop passed.");
+    }
+
     // All long-running measurements use only the synthetic profile, never the active user directory.
     private static async Task RunLoad(NoteStore store, string directory, bool soak)
     {
@@ -712,8 +808,9 @@ internal static class UiTests
         foreach (var name in new[] { "upcomingToggle", "overdueToggle" })
             ((Button)reminders.Controls.Find(name, true).Single()).PerformClick();
         await Task.Delay(500);
-        if (reminders.Controls.Find("reminderRow", true).Length != 100) throw new InvalidOperationException("Lost reminder rows.");
-        Console.WriteLine($"100 reminders expanded in {elapsed.ElapsedMilliseconds}ms including 500ms animation wait; DPI {reminders.DeviceDpi}.");
+        var activeCards = reminders.Controls.Find("reminderRow", true).Length;
+        if (activeCards is < 4 or > 12) throw new InvalidOperationException("Unexpected materialized reminder card count.");
+        Console.WriteLine($"100 reminders expanded with {activeCards} cards in {elapsed.ElapsedMilliseconds}ms including 500ms animation wait; DPI {reminders.DeviceDpi}.");
         reminders.Complete();
         using var editor = new EditorWindow(store, directory, () => {}) { ShowInTaskbar = false, Opacity = 0 };
         editor.Show();
@@ -725,7 +822,8 @@ internal static class UiTests
         while (clock.Elapsed < duration)
         {
             var processes = browser.Environment.GetProcessInfos().Select(info => (int)info.ProcessId).Append(Environment.ProcessId).Distinct().ToArray();
-            long memory = 0, cpu = 0;
+            long memory = 0, cpu = 0, privateBytes = 0;
+            var details = new List<string>();
             int handles = 0, gdi = 0;
             foreach (var id in processes)
             {
@@ -733,6 +831,9 @@ internal static class UiTests
                 {
                     using var process = Process.GetProcessById(id);
                     memory += process.WorkingSet64;
+                    var committed = process.PrivateMemorySize64;
+                    privateBytes += committed;
+                    details.Add($"{id}:{committed}");
                     cpu += (long)process.TotalProcessorTime.TotalMilliseconds;
                     handles += process.HandleCount;
                     gdi += GetGuiResources(process.Handle, 0);
@@ -743,7 +844,7 @@ internal static class UiTests
             {
                 try { return new FileInfo(path).Length; } catch (IOException) { return 0L; }
             });
-            Console.WriteLine($"t={clock.Elapsed.TotalSeconds:F0}s processes={processes.Length} ws={memory} handles={handles} gdi={gdi} cpu_ms={cpu} disk={disk}");
+            Console.WriteLine($"t={clock.Elapsed.TotalSeconds:F0}s processes={processes.Length} ws={memory} handles={handles} gdi={gdi} cpu_ms={cpu} disk={disk} private={privateBytes} pid_private={string.Join(",", details)}");
             await Task.Delay(soak ? 60000 : 3000);
         }
         editor.Close();

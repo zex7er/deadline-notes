@@ -170,7 +170,7 @@ internal sealed class ReminderWindow : Form
         Margin = Padding.Empty
     };
     private readonly ReminderViewport _viewport = new() { Dock = DockStyle.Fill };
-    private FlowLayoutPanel _list => _viewport.Content;
+    private Panel _list => _viewport.Content;
     private readonly System.Windows.Forms.Timer _animation = new() { Interval = 15 };
     private readonly System.Diagnostics.Stopwatch _animationClock = new();
     private readonly TableLayoutPanel _header = new()
@@ -341,13 +341,13 @@ internal sealed class ReminderWindow : Form
                     TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty
                 };
                 toggle.FlatAppearance.BorderSize = 0;
-                var extra = new ReminderViewport { Name = key + "Extra", Height = 0, Visible = false };
-                toggle.Click += (_, _) => ToggleDrawer(overdue, toggle, extra, rows);
+                var extra = new ReminderViewport(virtualDrawer: true) { Name = key + "Extra", Height = 0, Visible = false };
+                extra.SetCards(rows.AsMemory(1), () => new ReminderCard(_titleFont, _acknowledge), ResizeCardForDpi);
+                toggle.Click += (_, _) => ToggleDrawer(overdue, toggle, rows.Length - 1);
                 _list.Controls.Add(toggle);
                 _list.Controls.Add(extra);
                 if (_expanded[overdue])
                 {
-                    extra.Content.Controls.AddRange(rows.Skip(1).Select(CreateCard).ToArray());
                     extra.Height = ScaleToMonitor(ExtraHeight);
                     extra.Visible = true;
                 }
@@ -391,19 +391,14 @@ internal sealed class ReminderWindow : Form
         return header;
     }
 
-    private void ToggleDrawer(bool overdue, Button toggle, ReminderViewport extra, ReminderRow[] rows)
+    private void ToggleDrawer(bool overdue, Button toggle, int count)
     {
         if (_animation.Enabled && _animatedGroup != overdue)
             SetDrawerHeight(_animatedGroup, _animationTo);
         _positionChosen = true;
         _animatedGroup = overdue;
         _expanded[overdue] = !_expanded[overdue];
-        toggle.Text = _expanded[overdue] ? "▾  Свернуть" : MoreCaption(rows.Length - 1);
-        if (_expanded[overdue] && extra.Content.Controls.Count == 0)
-        {
-            extra.Content.Controls.AddRange(rows.Skip(1).Select(CreateCard).ToArray());
-            ResizeRowsForDpi();
-        }
+        toggle.Text = _expanded[overdue] ? "▾  Свернуть" : MoreCaption(count);
         _animationFrom = _drawerHeight[overdue];
         _animationTo = _expanded[overdue] ? ExtraHeight : 0;
         PositionOnMonitor();
@@ -447,49 +442,9 @@ internal sealed class ReminderWindow : Form
 
     private ReminderCard CreateCard(ReminderRow reminder)
     {
-                var note = reminder.Note;
-                var row = new ReminderCard
-                {
-                    Name = "reminderRow", ColumnCount = 2, RowCount = 1, Height = 108,
-                    Margin = new Padding(0, 0, 0, 8), Padding = new Padding(9, 4, 9, 4)
-                };
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 106));
-                row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-                var details = new TableLayoutPanel { ColumnCount = 1, RowCount = 4, Dock = DockStyle.Fill, Margin = Padding.Empty };
-                details.RowStyles.Add(new RowStyle(SizeType.Percent, 20));
-                details.RowStyles.Add(new RowStyle(SizeType.Percent, 34));
-                details.RowStyles.Add(new RowStyle(SizeType.Percent, 23));
-                details.RowStyles.Add(new RowStyle(SizeType.Percent, 23));
-                details.Controls.Add(Line("groupName", reminder.Group, Color.Silver), 0, 0);
-                var title = Line("noteTitle", note.Title, Color.WhiteSmoke);
-                title.Font = _titleFont;
-                details.Controls.Add(title, 0, 1);
-                var tags = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
-                var (priorityName, background, foreground) = reminder.Priority;
-                tags.Controls.Add(new Label
-                {
-                    Name = "priority", Text = priorityName, ForeColor = foreground, BackColor = background,
-                    AutoSize = true, Padding = new Padding(5, 0, 5, 0), Margin = new Padding(0, 0, 8, 0)
-                });
-                tags.Controls.Add(new Label { Name = "deliveryStatus", Text = reminder.Status, ForeColor = reminder.StatusColor, AutoSize = true, Margin = Padding.Empty });
-                details.Controls.Add(tags, 0, 2);
-                details.Controls.Add(Line("deadline", $"Дедлайн · {note.Deadline?.ToLocalTime():dd.MM.yyyy HH:mm}", Color.Silver), 0, 3);
-                var button = new RoundedReminderButton { Text = "Получено", Width = 99, Height = 34, Anchor = AnchorStyles.Right };
-                button.Click += (_, _) => _acknowledge(reminder.Reminder);
-                button.Enter += (_, _) =>
-                {
-                    Control subject = row;
-                    for (Control? parent = row.Parent; parent is not null; parent = parent.Parent)
-                    {
-                        if (parent is not ReminderViewport viewport) continue;
-                        viewport.Reveal(subject);
-                        subject = viewport;
-                    }
-                };
-                row.Controls.Add(details, 0, 0);
-                row.Controls.Add(button, 1, 0);
-                return row;
+        var card = new ReminderCard(_titleFont, _acknowledge);
+        card.Bind(reminder);
+        return card;
     }
 
     private void AttachWindowDrag(Control header)
@@ -537,7 +492,7 @@ internal sealed class ReminderWindow : Form
         if (_positionChosen) PositionOnMonitor(Screen.FromPoint(pointer));
     }
 
-    private static Label Line(string name, string text, Color color) => new()
+    internal static Label Line(string name, string text, Color color) => new()
     {
         Name = name, Text = text, ForeColor = color, AutoEllipsis = true, UseMnemonic = false,
         TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill, Margin = Padding.Empty
@@ -562,23 +517,27 @@ internal sealed class ReminderWindow : Form
                 header.GetControlFromPosition(1, 0)!.Size = new Size(ScaleToMonitor(115), ScaleToMonitor(30));
             }
             if (control is Button) control.Height = ScaleToMonitor(30);
-            if (control is ReminderViewport)
+            if (control is ReminderViewport drawer)
+            {
+                drawer.SetCardMetrics(ScaleToMonitor(CardHeight), ScaleToMonitor(8));
                 control.Height = ScaleToMonitor(_drawerHeight[control.Name == "overdueExtra"]);
-        }
-        var cards = _list.Controls.OfType<ReminderCard>().Concat(
-            _list.Controls.OfType<ReminderViewport>().SelectMany(panel => panel.Content.Controls.OfType<ReminderCard>()));
-        foreach (var row in cards)
-        {
-            row.Height = ScaleToMonitor(CardHeight);
-            row.Padding = new Padding(ScaleToMonitor(9), ScaleToMonitor(4), ScaleToMonitor(9), ScaleToMonitor(4));
-            row.Margin = new Padding(0, 0, 0, ScaleToMonitor(8));
-            row.ColumnStyles[1].Width = ScaleToMonitor(106);
-            if (row.GetControlFromPosition(1, 0) is Button button)
-                button.Size = new Size(ScaleToMonitor(99), ScaleToMonitor(34));
+            }
+            if (control is ReminderCard card) ResizeCardForDpi(card);
         }
         _viewport.UpdateViewport();
         foreach (var extra in _list.Controls.OfType<ReminderViewport>()) extra.UpdateViewport();
         UpdateWindowCorners();
+    }
+
+    // Apply the window's DPI to both lead cards and the reusable drawer cards.
+    private void ResizeCardForDpi(ReminderCard row)
+    {
+        row.Height = ScaleToMonitor(CardHeight);
+        row.Padding = new Padding(ScaleToMonitor(9), ScaleToMonitor(4), ScaleToMonitor(9), ScaleToMonitor(4));
+        row.Margin = new Padding(0, 0, 0, ScaleToMonitor(8));
+        row.ColumnStyles[1].Width = ScaleToMonitor(106);
+        if (row.GetControlFromPosition(1, 0) is Button button)
+            button.Size = new Size(ScaleToMonitor(99), ScaleToMonitor(34));
     }
 
     protected override void OnSizeChanged(EventArgs e)
@@ -645,14 +604,107 @@ internal sealed class ReminderWindow : Form
     }
 }
 
+/// <summary>Shows one reminder and can be rebound when a drawer scrolls to another row.</summary>
 internal sealed class ReminderCard : TableLayoutPanel
 {
     internal static readonly Color CardSurface = Color.FromArgb(42, 42, 42);
+    private readonly Label _group = ReminderWindow.Line("groupName", "", Color.Silver);
+    private readonly Label _title = ReminderWindow.Line("noteTitle", "", Color.WhiteSmoke);
+    private readonly Label _deadline = ReminderWindow.Line("deadline", "", Color.Silver);
+    private readonly Label _priority = new()
+    {
+        Name = "priority", AutoSize = true, Padding = new Padding(5, 0, 5, 0), Margin = new Padding(0, 0, 8, 0)
+    };
+    private readonly Label _status = new() { Name = "deliveryStatus", AutoSize = true, Margin = Padding.Empty };
+    private readonly RoundedReminderButton _button = new()
+    {
+        Text = "Получено", Width = 99, Height = 34, Anchor = AnchorStyles.Right
+    };
+    private ReminderRow? _row;
 
-    internal ReminderCard()
+    internal ReminderCard(Font titleFont, Action<DueReminder> acknowledge)
     {
         BackColor = CardSurface;
         DoubleBuffered = true;
+        Name = "reminderRow";
+        ColumnCount = 2;
+        RowCount = 1;
+        Height = 108;
+        Margin = new Padding(0, 0, 0, 8);
+        Padding = new Padding(9, 4, 9, 4);
+        ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 106));
+        RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var details = new TableLayoutPanel { ColumnCount = 1, RowCount = 4, Dock = DockStyle.Fill, Margin = Padding.Empty };
+        details.RowStyles.Add(new RowStyle(SizeType.Percent, 20));
+        details.RowStyles.Add(new RowStyle(SizeType.Percent, 34));
+        details.RowStyles.Add(new RowStyle(SizeType.Percent, 23));
+        details.RowStyles.Add(new RowStyle(SizeType.Percent, 23));
+        details.Controls.Add(_group, 0, 0);
+        _title.Font = titleFont;
+        details.Controls.Add(_title, 0, 1);
+        var tags = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
+        tags.Controls.Add(_priority);
+        tags.Controls.Add(_status);
+        details.Controls.Add(tags, 0, 2);
+        details.Controls.Add(_deadline, 0, 3);
+        _button.Click += (_, _) =>
+        {
+            if (_row is { } row) acknowledge(row.Reminder);
+        };
+        _button.Enter += (_, _) =>
+        {
+            Control subject = this;
+            for (Control? parent = Parent; parent is not null; parent = parent.Parent)
+            {
+                if (parent is not ReminderViewport viewport) continue;
+                viewport.Reveal(subject);
+                subject = viewport;
+            }
+        };
+        Controls.Add(details, 0, 0);
+        Controls.Add(_button, 1, 0);
+    }
+
+    // Update every data-dependent field, including the target of the action button.
+    internal void Bind(ReminderRow row)
+    {
+        _row = row;
+        _group.Text = row.Group;
+        _title.Text = row.Note.Title;
+        _deadline.Text = $"Дедлайн · {row.Note.Deadline?.ToLocalTime():dd.MM.yyyy HH:mm}";
+        (_priority.Text, _priority.BackColor, _priority.ForeColor) = row.Priority;
+        _status.Text = row.Status;
+        _status.ForeColor = row.StatusColor;
+    }
+
+    // Only visible actions join native tab order. Move focus away before a button is repurposed.
+    internal void SetInView(bool inView, Control scrollbar)
+    {
+        _button.TabStop = inView;
+        if (inView) return;
+        if (_button.Capture) _button.Capture = false;
+        if (_button.Focused) scrollbar.Focus();
+    }
+
+    // Retain the native controls for reuse without exposing the old record to an action.
+    internal void HideForReuse(Control scrollbar)
+    {
+        SetInView(false, scrollbar);
+        Visible = false;
+        _row = null;
+    }
+
+    internal bool FocusAction() => _button.Focus();
+
+    protected override bool ProcessDialogKey(Keys keyData)
+    {
+        if ((keyData & (Keys.KeyCode | Keys.Control | Keys.Alt)) == Keys.Tab &&
+            Parent?.Parent is ReminderViewport viewport &&
+            viewport.MoveCardFocus(this, (keyData & Keys.Shift) != 0))
+            return true;
+        return base.ProcessDialogKey(keyData);
     }
 
     internal static GraphicsPath RoundedPath(Size size, int diameter)

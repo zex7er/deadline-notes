@@ -6,7 +6,10 @@ internal static class Program
     private static void Main(string[] args)
     {
         if (args is ["--self-test"])
-            Environment.ExitCode = StoreTests.Run();
+        {
+            try { SourceTests.Run(); Environment.ExitCode = StoreTests.Run(); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+        }
         else if (args is ["--stress-test"] or ["--soak-test"])
             Environment.ExitCode = UiTests.Run(stress: true, soak: args[0] == "--soak-test");
         else if (args is ["--ui-self-test"])
